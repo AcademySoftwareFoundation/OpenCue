@@ -516,7 +516,7 @@ class RqCore(object):
         self.__whenIdle = True
         self.sendStatusReport()
         if not self.__cache:
-            self.shutdownRqdNow()
+            self.shutdownRqdNow(wait=False)
 
     def rebootNow(self):
         """Kill all running frames and reboot machine.
@@ -528,7 +528,7 @@ class RqCore(object):
             log.warning(err)
             raise rqd.rqexceptions.RqdException(err)
         self.__reboot = True
-        self.shutdownRqdNow()
+        self.shutdownRqdNow(wait=False)
 
     def rebootIdle(self):
         """When machine is idle, reboot it"""
@@ -538,7 +538,7 @@ class RqCore(object):
         self.__reboot = True
         self.sendStatusReport()
         if not self.__cache and not self.machine.isUserLoggedIn():
-            self.shutdownRqdNow()
+            self.shutdownRqdNow(wait=False)
 
     def shouldStartNimby(self):
         """Decide if the nimby logic should be turned on"""

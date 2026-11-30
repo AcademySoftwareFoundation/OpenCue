@@ -329,9 +329,17 @@ class _Http2ClientConnection(object):
         """Drains and processes pending non-blocking frames on an idle connection."""
         if self.closed:
             return False
+        start_time = time.monotonic()
+        max_duration = 0.5 if deadline is None else None
         try:
             self._sock.setblocking(False)
+            bytes_drained = 0
             while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    self.closed = True
+                    return False
+                if max_duration is not None and (time.monotonic() - start_time) >= max_duration:
+                    break
                 try:
                     raw = self._sock.recv(65536)
                 except BlockingIOError:
@@ -339,6 +347,9 @@ class _Http2ClientConnection(object):
                 if not raw:
                     self.closed = True
                     return False
+                bytes_drained += len(raw)
+                if bytes_drained > 256 * 1024:
+                    break
                 events = self._conn.receive_data(raw)
                 for event in events:
                     if isinstance(event, h2.events.ConnectionTerminated):
@@ -356,7 +367,8 @@ class _Http2ClientConnection(object):
         out = self._conn.data_to_send()
         if out:
             try:
-                self._sock.settimeout(self._remaining_timeout(deadline))
+                if deadline is not None:
+                    self._sock.settimeout(self._remaining_timeout(deadline))
                 self._sock.sendall(out)
             except socket.timeout:
                 self.closed = True
@@ -368,9 +380,11 @@ class _Http2ClientConnection(object):
                 return False
         return True
 
-    def _flush(self):
+    def _flush(self, deadline=None):
         out = self._conn.data_to_send()
         if out:
+            if deadline is not None:
+                self._sock.settimeout(self._remaining_timeout(deadline))
             self._sock.sendall(out)
 
     def _remaining_timeout(self, deadline):
@@ -394,7 +408,11 @@ class _Http2ClientConnection(object):
             self.closed = True
             raise EOFError("Connection closed by peer")
         events = self._conn.receive_data(raw)
-        self._flush()
+        try:
+            self._flush(deadline)
+        except socket.timeout:
+            self.closed = True
+            raise RpcError(StatusCode.DEADLINE_EXCEEDED, "Deadline exceeded")
         return events
 
     def call(
@@ -490,7 +508,7 @@ class _Http2ClientConnection(object):
                                 self._conn.reset_stream(
                                     stream_id, error_code=h2.errors.ErrorCodes.CANCEL
                                 )
-                                self._flush()
+                                self._flush(deadline)
                             except (OSError, h2.exceptions.H2Error):
                                 pass
                             raise RpcError(
@@ -504,7 +522,7 @@ class _Http2ClientConnection(object):
                         self._conn.acknowledge_received_data(
                             event.flow_controlled_length, stream_id
                         )
-                        self._flush()
+                        self._flush(deadline)
                 elif (
                     isinstance(event, h2.events.TrailersReceived)
                     and event.stream_id == stream_id
@@ -1590,10 +1608,20 @@ class Http2Server(object):
         with self._conn_lock:
             handlers = list(self._conn_handlers)
         for handler in handlers:
-            handler.close()
+            try:
+                handler._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                handler._sock.close()
+            except OSError:
+                pass
+
         timeout = min(grace, 2.0) if grace is not None else 0.5
+        join_deadline = time.monotonic() + (grace if grace is not None else 1.0) + timeout
         for thread in self._accept_threads:
-            thread.join(timeout=timeout)
+            rem = max(0.01, join_deadline - time.monotonic())
+            thread.join(timeout=min(timeout, rem))
 
 
 def server(thread_pool, options=None, *_args, **_kwargs):

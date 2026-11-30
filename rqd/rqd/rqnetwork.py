@@ -269,6 +269,8 @@ class Network(object):
         self.rqCore = rqCore
         self.grpcServer = None
         self.channel = None
+        self._stop_thread = None
+        self._stop_lock = threading.Lock()
 
     def start_grpc(self):
         """Starts the gRPC server."""
@@ -277,14 +279,15 @@ class Network(object):
 
     def stopGrpc(self, wait=True):
         """Stops the gRPC server."""
-        if self.grpcServer:
-            stop_thread = (
-                self.grpcServer.shutdown()
-                if wait
-                else self.grpcServer.shutdown(wait=False)
-            )
-            del self.grpcServer
-            return stop_thread
+        with self._stop_lock:
+            if self.grpcServer:
+                if self._stop_thread is None:
+                    self._stop_thread = self.grpcServer.shutdown(wait=wait)
+                stop_thread = self._stop_thread
+                self.grpcServer = None
+                if wait and stop_thread is not None:
+                    stop_thread.join()
+                return stop_thread
         return None
 
     def closeChannel(self):
