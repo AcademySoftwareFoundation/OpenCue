@@ -520,160 +520,237 @@ impl FrameManager {
     /// Monitors a killed frame to ensure it fully terminates.
     ///
     /// After a frame is killed, this function spawns a background task that periodically checks
-    /// if the frame's processes have fully terminated. Processes still running after the
-    /// time limit (see [`KillEscalation`]) are force killed, or reported when force killing is
-    /// off. A contained launch is only ever force killed through its cgroup, never by pid, and
-    /// its cgroup is killed even when its processes can't be listed (see
-    /// [`on_unknown_lineage`]).
+    /// if the frame's processes have fully terminated, and escalates when they linger: a
+    /// contained launch through its cgroup ([`KillMonitor::watch_contained`]), every other launch
+    /// through its session ([`KillMonitor::watch_session`]).
     ///
     /// # Arguments
     ///
     /// * `frame_pid` - The process ID of the killed frame
     /// * `running_frame` - Reference to the RunningFrame object that was killed
     fn monitor_killed_frame(&self, frame_pid: u32, running_frame: &RunningFrame) {
-        // Tracked by launch, so a retry of the frame on this host is out of reach.
-        let launch = running_frame.launch();
-        let escalation = KillEscalation::for_frame(launch.contained, &CONFIG.runner);
+        // Now into localized timestamp
+        let time_str: DateTime<Local> = SystemTime::now().into();
+        let monitor = KillMonitor {
+            machine: Arc::clone(&self.machine),
+            // Tracked by launch, so a retry of the frame on this host is out of reach.
+            launch: running_frame.launch(),
+            frame_pid,
+            job_str: format!("{}", running_frame),
+            kill_request_time: time_str.format("%Y-%m-%d %H:%M:%S").to_string(),
+        };
+        if monitor.launch.contained {
+            tokio::spawn(monitor.watch_contained());
+        } else {
+            tokio::spawn(monitor.watch_session());
+        }
+    }
+}
+
+/// Follows up on a kill request until the frame's processes are gone, see
+/// [`FrameManager::monitor_killed_frame`].
+struct KillMonitor {
+    machine: Arc<MachineImpl>,
+    launch: FrameLaunch,
+    frame_pid: u32,
+    /// The frame, as named in the logs.
+    job_str: String,
+    kill_request_time: String,
+}
+
+impl KillMonitor {
+    /// Monitors a contained launch, which is only ever force killed through its cgroup, never
+    /// by pid: the wrapper pid may have been reused once the wrapper exited, so only the cgroup
+    /// is trusted to tell the frame's processes.
+    ///
+    /// Processes still running after the grace period (see [`KillEscalation`]) have their
+    /// cgroup killed, and killed once more if they are still there a tick later. The cgroup is
+    /// killed even when its processes can't be listed (see [`on_unknown_lineage`]).
+    async fn watch_contained(self) {
+        let Self {
+            machine,
+            launch,
+            frame_pid,
+            job_str,
+            kill_request_time,
+        } = self;
+        let escalation = KillEscalation::for_frame(true, &CONFIG.runner);
         let interval_seconds = escalation.interval.as_secs();
         let mut monitor_limit_seconds = escalation.timeout.as_secs();
-        let force_kill = escalation.force;
-        let mut tried_to_force_kill_session = false;
+        let mut killed_cgroup = false;
         let mut blind_kill_attempts = 0;
         let mut interval = time::interval(escalation.interval);
 
-        // Now into localized timestamp
-        let time_str: DateTime<Local> = SystemTime::now().into();
-        let kill_request_time = time_str.format("%Y-%m-%d %H:%M:%S").to_string();
+        loop {
+            interval.tick().await;
 
-        let job_str = format!("{}", running_frame);
-        let machine = Arc::clone(&self.machine);
-
-        tokio::spawn(async move {
-            loop {
-                interval.tick().await;
-
-                let active_lineage = match machine.get_active_proc_lineage(launch, frame_pid).await
-                {
-                    Lineage::Active(lineage) => Some(lineage),
-                    Lineage::Gone => None,
-                    Lineage::Unknown => {
-                        match on_unknown_lineage(
-                            launch.contained,
-                            monitor_limit_seconds == 0,
-                            blind_kill_attempts,
-                        ) {
-                            UnknownLineageStep::Wait => {
-                                warn!(
-                                    "Couldn't tell whether {} is still being killed, \
-                                    checking again later",
+            let lineage = match machine.get_active_proc_lineage(launch, frame_pid).await {
+                Lineage::Active(lineage) => lineage,
+                Lineage::Gone => break,
+                Lineage::Unknown => {
+                    match on_unknown_lineage(true, monitor_limit_seconds == 0, blind_kill_attempts)
+                    {
+                        UnknownLineageStep::Wait => {
+                            warn!(
+                                "Couldn't tell whether {} is still being killed, \
+                                checking again later",
+                                job_str
+                            );
+                            monitor_limit_seconds =
+                                monitor_limit_seconds.saturating_sub(interval_seconds);
+                        }
+                        UnknownLineageStep::KillCgroup => {
+                            blind_kill_attempts += 1;
+                            killed_cgroup = true;
+                            match machine.kill_session(launch, frame_pid, true).await {
+                                Ok(()) => warn!(
+                                    "Kill timeout for {}. Couldn't list its processes, \
+                                    killed its cgroup",
                                     job_str
-                                );
-                                monitor_limit_seconds =
-                                    monitor_limit_seconds.saturating_sub(interval_seconds);
-                            }
-                            UnknownLineageStep::KillCgroup => {
-                                blind_kill_attempts += 1;
-                                tried_to_force_kill_session = true;
-                                match machine.kill_session(launch, frame_pid, true).await {
-                                    Ok(()) => warn!(
-                                        "Kill timeout for {}. Couldn't list its processes, \
-                                        killed its cgroup",
-                                        job_str
-                                    ),
-                                    Err(err) => warn!(
-                                        "Kill timeout for {}. Couldn't list its processes \
-                                        and failed to kill its cgroup. {}",
-                                        job_str, err
-                                    ),
-                                }
-                            }
-                            UnknownLineageStep::GiveUp => {
-                                error!(
-                                    "Gave up waiting on {} termination. Kill has been \
-                                    requested at {} but its processes couldn't be listed \
-                                    after {} cgroup kills.",
-                                    job_str, kill_request_time, blind_kill_attempts
-                                );
-                                break;
+                                ),
+                                Err(err) => warn!(
+                                    "Kill timeout for {}. Couldn't list its processes \
+                                    and failed to kill its cgroup. {}",
+                                    job_str, err
+                                ),
                             }
                         }
-                        continue;
-                    }
-                };
-                if let Some(lineage) = active_lineage {
-                    let lineage = tracked_lineage(launch.contained, lineage, frame_pid);
-                    // Check limit before decrementing as tick() returns immediately on the first call
-                    if monitor_limit_seconds == 0 || tried_to_force_kill_session {
-                        // Notify only
-                        if !force_kill {
+                        UnknownLineageStep::GiveUp => {
                             error!(
-                                "Gave up waiting on {} termination. \
-                                Kill has been requested at {} but proc({}) lineage is still active: {:?}.",
-                                job_str, kill_request_time, frame_pid, lineage
+                                "Gave up waiting on {} termination. Kill has been \
+                                requested at {} but its processes couldn't be listed \
+                                after {} cgroup kills.",
+                                job_str, kill_request_time, blind_kill_attempts
                             );
                             break;
                         }
-
-                        // Force kill
-                        if !tried_to_force_kill_session {
-                            tried_to_force_kill_session = true;
-                            // First try to force kill the session
-                            match machine.kill_session(launch, frame_pid, true).await {
-                                Ok(()) => {
-                                    info!(
-                                        "Kill timeout for {}. Used force_kill on the processes \
-                                        of frame pid {} to kill {:?}",
-                                        job_str, frame_pid, lineage
-                                    )
-                                }
-                                Err(err) => {
-                                    warn!(
-                                        "Failed to force_kill {} lineage = {:?}. {}",
-                                        job_str, lineage, err
-                                    )
-                                }
-                            }
-                        } else if launch.contained {
-                            // The wrapper pid may have been reused once the wrapper exited, so
-                            // only the cgroup is trusted to tell the frame's processes.
-                            match machine.kill_session(launch, frame_pid, true).await {
-                                Ok(()) => info!(
-                                    "Kill timeout for {}. Killed the cgroup again to kill {:?}",
-                                    job_str, lineage
-                                ),
-                                Err(err) => warn!(
-                                    "Failed to force_kill {} lineage = {:?}. {}",
-                                    job_str, lineage, err
-                                ),
-                            }
-                            break;
-                        } else {
-                            match machine.force_kill(&lineage).await {
-                                Ok(()) => info!(
-                                    "Kill timeout for {}. Used force_kill on {:?}",
-                                    job_str, lineage
-                                ),
-                                Err(err) => warn!(
-                                    "Failed to force_kill {} lineage = {:?}. {}",
-                                    job_str, lineage, err
-                                ),
-                            }
-                            break;
-                        }
-                    } else {
-                        info!(
-                            "Frame {} still being killed. \
-                            Kill has been requested at {} but proc({}) lineage is still active: {:?}.",
-                            job_str, kill_request_time, frame_pid, lineage
-                        );
                     }
-                } else {
+                    continue;
+                }
+            };
+            // Check limit before decrementing as tick() returns immediately on the first call
+            if monitor_limit_seconds == 0 || killed_cgroup {
+                let first_kill = !killed_cgroup;
+                killed_cgroup = true;
+                match machine.kill_session(launch, frame_pid, true).await {
+                    Ok(()) if first_kill => info!(
+                        "Kill timeout for {}. Used force_kill on the processes \
+                        of frame pid {} to kill {:?}",
+                        job_str, frame_pid, lineage
+                    ),
+                    Ok(()) => info!(
+                        "Kill timeout for {}. Killed the cgroup again to kill {:?}",
+                        job_str, lineage
+                    ),
+                    Err(err) => warn!(
+                        "Failed to force_kill {} lineage = {:?}. {}",
+                        job_str, lineage, err
+                    ),
+                }
+                if !first_kill {
+                    break;
+                }
+            } else {
+                info!(
+                    "Frame {} still being killed. \
+                    Kill has been requested at {} but proc({}) lineage is still active: {:?}.",
+                    job_str, kill_request_time, frame_pid, lineage
+                );
+            }
+
+            monitor_limit_seconds = monitor_limit_seconds.saturating_sub(interval_seconds);
+        }
+    }
+
+    /// Monitors a launch tracked by its session.
+    ///
+    /// Processes still running after the time limit (see [`KillEscalation`]) are force killed,
+    /// first through the session and then by pid if they are still there a tick later, or only
+    /// reported when force killing is off. Nothing is escalated while the processes can't be
+    /// listed.
+    async fn watch_session(self) {
+        let Self {
+            machine,
+            launch,
+            frame_pid,
+            job_str,
+            kill_request_time,
+        } = self;
+        let escalation = KillEscalation::for_frame(false, &CONFIG.runner);
+        let interval_seconds = escalation.interval.as_secs();
+        let mut monitor_limit_seconds = escalation.timeout.as_secs();
+        let mut tried_to_force_kill_session = false;
+        let mut interval = time::interval(escalation.interval);
+
+        loop {
+            interval.tick().await;
+
+            let lineage = match machine.get_active_proc_lineage(launch, frame_pid).await {
+                Lineage::Active(lineage) => tracked_lineage(false, lineage, frame_pid),
+                Lineage::Gone => break,
+                Lineage::Unknown => {
+                    warn!(
+                        "Couldn't tell whether {} is still being killed, \
+                        checking again later",
+                        job_str
+                    );
+                    monitor_limit_seconds = monitor_limit_seconds.saturating_sub(interval_seconds);
+                    continue;
+                }
+            };
+            // Check limit before decrementing as tick() returns immediately on the first call
+            if monitor_limit_seconds == 0 || tried_to_force_kill_session {
+                // Notify only
+                if !escalation.force {
+                    error!(
+                        "Gave up waiting on {} termination. \
+                        Kill has been requested at {} but proc({}) lineage is still active: {:?}.",
+                        job_str, kill_request_time, frame_pid, lineage
+                    );
                     break;
                 }
 
-                monitor_limit_seconds = monitor_limit_seconds.saturating_sub(interval_seconds);
+                if !tried_to_force_kill_session {
+                    tried_to_force_kill_session = true;
+                    // First try to force kill the session
+                    match machine.kill_session(launch, frame_pid, true).await {
+                        Ok(()) => {
+                            info!(
+                                "Kill timeout for {}. Used force_kill on the processes \
+                                of frame pid {} to kill {:?}",
+                                job_str, frame_pid, lineage
+                            )
+                        }
+                        Err(err) => {
+                            warn!(
+                                "Failed to force_kill {} lineage = {:?}. {}",
+                                job_str, lineage, err
+                            )
+                        }
+                    }
+                } else {
+                    match machine.force_kill(&lineage).await {
+                        Ok(()) => info!(
+                            "Kill timeout for {}. Used force_kill on {:?}",
+                            job_str, lineage
+                        ),
+                        Err(err) => warn!(
+                            "Failed to force_kill {} lineage = {:?}. {}",
+                            job_str, lineage, err
+                        ),
+                    }
+                    break;
+                }
+            } else {
+                info!(
+                    "Frame {} still being killed. \
+                    Kill has been requested at {} but proc({}) lineage is still active: {:?}.",
+                    job_str, kill_request_time, frame_pid, lineage
+                );
             }
-        });
+
+            monitor_limit_seconds = monitor_limit_seconds.saturating_sub(interval_seconds);
+        }
     }
 }
 
