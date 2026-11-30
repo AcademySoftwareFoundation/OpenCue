@@ -47,9 +47,13 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::fd::RawFd,
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::process::CommandExt,
+    },
     path::{Path, PathBuf},
-    sync::OnceLock,
+    process::Command,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -77,10 +81,10 @@ static FRAME_CGROUPS: OnceLock<Option<FrameCgroups>> = OnceLock::new();
 
 /// Sets up frame cgroups for this rqd instance when `enabled` by creating `<service>/frames`.
 ///
-/// When the host can't contain frames (no cgroup v2, or `<service>/frames` can't be created) a
-/// warning is logged and frames are tracked by session, as when disabled. Delegation of the
-/// service cgroup is not verified (see the module docs). Must be called once at startup, before
-/// any frame is launched or recovered.
+/// When the host can't contain frames (no cgroup v2, `<service>/frames` can't be created, or a
+/// probe process can't be started in a frame cgroup) a warning is logged and frames are tracked
+/// by session, as when disabled. Delegation of the service cgroup is not verified (see the
+/// module docs). Must be called once at startup, before any frame is launched or recovered.
 pub fn init(enabled: bool) {
     let frame_cgroups = if enabled { setup_from_host() } else { None };
     if FRAME_CGROUPS.set(frame_cgroups).is_err() {
@@ -91,7 +95,8 @@ pub fn init(enabled: bool) {
 fn setup_from_host() -> Option<FrameCgroups> {
     let setup = fs::read_to_string(SELF_CGROUP)
         .map_err(|err| miette!("Failed to read {SELF_CGROUP}: {err}"))
-        .and_then(|own_cgroup| FrameCgroups::setup(Path::new(CGROUP_MOUNT), &own_cgroup));
+        .and_then(|own_cgroup| FrameCgroups::setup(Path::new(CGROUP_MOUNT), &own_cgroup))
+        .and_then(|frame_cgroups| frame_cgroups.probe().map(|()| frame_cgroups));
     match setup {
         Ok(frame_cgroups) => {
             info!(
@@ -131,9 +136,11 @@ pub fn join(procs_fd: RawFd) -> io::Result<()> {
 }
 
 /// The cgroup holding one child cgroup per frame (`<service>/frames`).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FrameCgroups {
     path: PathBuf,
+    /// Frame cgroups whose reap failed, to be reaped again by [`Self::retry_failed_reaps`].
+    failed_reaps: Mutex<Vec<FrameCgroup>>,
 }
 
 impl FrameCgroups {
@@ -147,12 +154,41 @@ impl FrameCgroups {
         let frames = service_cgroup(mount, own_cgroup)?.join(FRAMES_CGROUP);
         create_cgroup_dir(&frames)
             .map_err(|err| miette!("Failed to create {}: {err}", frames.display()))?;
-        Ok(Self { path: frames })
+        Ok(Self::at(frames))
     }
 
-    #[cfg(test)]
     pub(crate) fn at(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            failed_reaps: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Checks that a process can be started in a frame cgroup the way frames are, by running
+    /// `true` in a cgroup of its own. A host that fails it can't contain frames, so every launch
+    /// would fail at its join.
+    fn probe(&self) -> Result<()> {
+        let cgroup = self.create(&Uuid::new_v4())?;
+        let joined = cgroup.open_procs().and_then(|procs| {
+            let procs_fd = procs.as_raw_fd();
+            let mut command = Command::new("true");
+            unsafe {
+                command.pre_exec(move || join(procs_fd));
+            }
+            match command.status() {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(miette!(
+                    "The probe process in {} failed: {status}",
+                    cgroup.path.display()
+                )),
+                Err(err) => Err(miette!(
+                    "Failed to start a process in {}: {err}",
+                    cgroup.path.display()
+                )),
+            }
+        });
+        let removed = cgroup.remove();
+        joined.and(removed)
     }
 
     fn frame_path(&self, launch_id: &Uuid) -> PathBuf {
@@ -225,7 +261,7 @@ impl FrameCgroups {
     /// Meant for startup, after snapshot recovery, with the launch ids of the recovered frames:
     /// any other frame cgroup holds processes of a frame rqd has lost track of. Taken before
     /// any frame is launched, the list can't include a new launch, which gets a cgroup of its
-    /// own. Reap them with [`reap_orphans`].
+    /// own. Reap them with [`Self::reap_orphans`].
     pub fn orphans(&self, launch_ids: &[Uuid]) -> Result<Vec<FrameCgroup>> {
         let known: HashSet<String> = launch_ids.iter().map(Uuid::to_string).collect();
         let entries = fs::read_dir(&self.path)
@@ -237,25 +273,66 @@ impl FrameCgroups {
             .map(|entry| FrameCgroup { path: entry.path() })
             .collect())
     }
-}
 
-/// Kills and removes the orphan frame cgroups found by [`FrameCgroups::orphans`], concurrently,
-/// logging the outcome for each.
-pub async fn reap_orphans(orphans: Vec<FrameCgroup>) {
-    join_all(orphans.iter().map(|orphan| async move {
-        match orphan.reap().await {
-            Ok(Some(count)) => info!(
-                "Removed orphan frame cgroup {}, killed {count} leftover processes",
-                orphan.path.display()
-            ),
-            Ok(None) => info!(
-                "Removed orphan frame cgroup {}, killed its uncounted leftover processes",
-                orphan.path.display()
-            ),
-            Err(err) => warn!("Failed to reap orphan frame cgroup. {err}"),
+    /// Kills whatever is left in `cgroup`, waits for it to empty and removes it (see
+    /// [`FrameCgroup::reap`] for what is returned).
+    ///
+    /// A cgroup that fails to be reaped, for instance because a process stuck in the kernel
+    /// outlives the wait, is kept and reaped again by [`Self::retry_failed_reaps`].
+    pub async fn reap(&self, cgroup: FrameCgroup) -> Result<Option<usize>> {
+        let reaped = cgroup.reap().await;
+        if reaped.is_err() {
+            self.lock_failed_reaps().push(cgroup);
         }
-    }))
-    .await;
+        reaped
+    }
+
+    /// Tries again to remove the cgroups whose reap failed, killing what is left in them once
+    /// more. Doesn't wait on them, so it is cheap to call periodically: a cgroup that is still
+    /// populated is left for the next call.
+    pub fn retry_failed_reaps(&self) {
+        self.lock_failed_reaps()
+            .retain(|cgroup| match cgroup.reap_now() {
+                Ok(()) => {
+                    info!(
+                        "Removed frame cgroup {} on a reap retry",
+                        cgroup.path.display()
+                    );
+                    false
+                }
+                // The failed reap was already reported when the cgroup was queued
+                Err(err) => {
+                    debug!("Frame cgroup reap retry failed. {err}");
+                    true
+                }
+            });
+    }
+
+    fn lock_failed_reaps(&self) -> std::sync::MutexGuard<'_, Vec<FrameCgroup>> {
+        self.failed_reaps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Kills and removes the orphan frame cgroups found by [`Self::orphans`], concurrently,
+    /// logging the outcome for each.
+    pub async fn reap_orphans(&self, orphans: Vec<FrameCgroup>) {
+        join_all(orphans.into_iter().map(|orphan| async move {
+            let path = orphan.path.clone();
+            match self.reap(orphan).await {
+                Ok(Some(count)) => info!(
+                    "Removed orphan frame cgroup {}, killed {count} leftover processes",
+                    path.display()
+                ),
+                Ok(None) => info!(
+                    "Removed orphan frame cgroup {}, killed its uncounted leftover processes",
+                    path.display()
+                ),
+                Err(err) => warn!("Failed to reap orphan frame cgroup, it will be retried. {err}"),
+            }
+        }))
+        .await;
+    }
 }
 
 /// The cgroup of a single frame launch (`<service>/frames/<launch_id>`).
@@ -416,7 +493,9 @@ impl FrameCgroup {
     ///
     /// Unless `cgroup.events` confirms the cgroup is empty, it is killed, so a failed read
     /// never leaves processes behind.
-    pub async fn reap(&self) -> Result<Option<usize>> {
+    ///
+    /// Reap through [`FrameCgroups::reap`], which retries a failed reap later.
+    async fn reap(&self) -> Result<Option<usize>> {
         if !self.path.exists() {
             return Ok(Some(0));
         }
@@ -442,6 +521,18 @@ impl FrameCgroup {
         // `cgroup.events`
         self.remove()?;
         Ok(leftover)
+    }
+
+    /// [`Self::reap`] without the wait: kills whatever is left in the cgroup and removes it,
+    /// which fails while it is still populated.
+    fn reap_now(&self) -> Result<()> {
+        if !self.path.exists() {
+            return Ok(());
+        }
+        if !matches!(self.is_populated(), Ok(false)) {
+            self.kill()?;
+        }
+        self.remove()
     }
 }
 
@@ -1025,7 +1116,7 @@ mod tests {
         let path = own_cgroup.join(format!("rqd-test-{}", Uuid::new_v4()));
         fs::create_dir(&path)
             .map_err(|err| format!("failed to create {}: {err}", path.display()))?;
-        Ok(FrameCgroups { path })
+        Ok(FrameCgroups::at(path))
     }
 
     /// A long-lived process started in `cgroup`, joined from `pre_exec` as frames are.
@@ -1156,7 +1247,7 @@ mod tests {
         );
 
         let start = Instant::now();
-        reap_orphans(found).await;
+        frame_cgroups.reap_orphans(found).await;
 
         assert!(
             start.elapsed() < REAP_TIMEOUT * 2,
@@ -1167,6 +1258,98 @@ mod tests {
         }
         assert_eq!(read(&recovered.path.join("cgroup.kill")), "");
         assert_eq!(read(&launched.path.join("cgroup.kill")), "");
+        // None of them emptied, so all are left for a retry
+        assert_eq!(frame_cgroups.lock_failed_reaps().len(), orphans.len());
+    }
+
+    #[tokio::test]
+    async fn a_failed_reap_is_retried_until_the_cgroup_is_removed() {
+        let dir = TempDir::new().unwrap();
+        let frame_cgroups = FrameCgroups::at(dir.path());
+        let cgroup = frame_cgroups.create(&Uuid::new_v4()).unwrap();
+        // The fake cgroup isn't empty as a directory, so it can't be removed
+        write(&cgroup.path.join("cgroup.events"), "populated 0\n");
+
+        assert!(frame_cgroups.reap(cgroup.clone()).await.is_err());
+        assert_eq!(frame_cgroups.lock_failed_reaps().len(), 1);
+
+        frame_cgroups.retry_failed_reaps();
+        assert!(cgroup.path.exists());
+        assert_eq!(frame_cgroups.lock_failed_reaps().len(), 1);
+
+        // The kernel lets go of the cgroup
+        fs::remove_file(cgroup.path.join("cgroup.events")).unwrap();
+        write(&cgroup.path.join("cgroup.kill"), "");
+        let kernel = remove_once_killed(cgroup.path.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !frame_cgroups.lock_failed_reaps().is_empty() && Instant::now() < deadline {
+            frame_cgroups.retry_failed_reaps();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        kernel.await.unwrap();
+
+        assert!(!cgroup.path.exists());
+        assert!(frame_cgroups.lock_failed_reaps().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_successful_reap_is_not_retried() {
+        let dir = TempDir::new().unwrap();
+        let frame_cgroups = FrameCgroups::at(dir.path());
+        let cgroup = frame_cgroups.create(&Uuid::new_v4()).unwrap();
+        write(&cgroup.path.join("cgroup.kill"), "");
+        let kernel = remove_once_killed(cgroup.path.clone());
+
+        frame_cgroups.reap(cgroup).await.expect("reap");
+        kernel.await.unwrap();
+
+        assert!(frame_cgroups.lock_failed_reaps().is_empty());
+    }
+
+    #[test]
+    fn a_failed_probe_leaves_no_cgroup_behind() {
+        // A fake cgroup has no `cgroup.procs` for the probe process to join
+        let dir = TempDir::new().unwrap();
+        let frame_cgroups = FrameCgroups::at(dir.path());
+
+        assert!(frame_cgroups.probe().is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probes_on_a_real_kernel() {
+        let Some(frame_cgroups) = real_frame_cgroups() else {
+            return;
+        };
+
+        frame_cgroups.probe().expect("probe");
+
+        assert_eq!(fs::read_dir(&frame_cgroups.path).unwrap().count(), 0);
+        fs::remove_dir(&frame_cgroups.path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn retries_a_failed_reap_on_a_real_kernel() {
+        let Some(frame_cgroups) = real_frame_cgroups() else {
+            return;
+        };
+        let cgroup = frame_cgroups.create(&Uuid::new_v4()).unwrap();
+        let mut child = spawn_in(&cgroup, "exec sleep 60");
+        // As left by a reap that timed out with the cgroup still populated
+        frame_cgroups.lock_failed_reaps().push(cgroup.clone());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !frame_cgroups.lock_failed_reaps().is_empty() && Instant::now() < deadline {
+            frame_cgroups.retry_failed_reaps();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert!(frame_cgroups.lock_failed_reaps().is_empty());
+        assert!(!cgroup.path.exists());
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        fs::remove_dir(&frame_cgroups.path).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -1182,7 +1365,9 @@ mod tests {
             frame_cgroups.create(orphan).unwrap();
         }
 
-        reap_orphans(frame_cgroups.orphans(&[recovered]).unwrap()).await;
+        frame_cgroups
+            .reap_orphans(frame_cgroups.orphans(&[recovered]).unwrap())
+            .await;
 
         assert!(frame_cgroups.open(&recovered).unwrap().is_some());
         for orphan in &orphans {

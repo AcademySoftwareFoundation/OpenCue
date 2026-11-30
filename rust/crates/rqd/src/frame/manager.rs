@@ -224,6 +224,16 @@ impl FrameManager {
                 }
                 Err(err) => {
                     error!("Snapshot {} recover failed: {}", path, err);
+                    if matches!(err, SnapshotError::Read(_)) {
+                        let full_path = std::path::absolute(&path)
+                            .map_or_else(|_| path.clone(), |full| full.display().to_string());
+                        warn!(
+                            "Snapshot {full_path} is kept as its frame may still be running. \
+                             With frame cgroups on, orphan frame cgroups aren't swept at startup \
+                             while it can't be read: move or remove the file to re-enable the \
+                             sweep"
+                        );
+                    }
                     if recovery.reject(&err) {
                         if let Err(err) = fs::remove_file(&path) {
                             warn!("Snapshot {} failed to be cleared. {}", path, err);

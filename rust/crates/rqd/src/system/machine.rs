@@ -528,6 +528,10 @@ impl MachineMonitor {
                         }
                     }
                     _ = interval.tick() => {
+                        #[cfg(unix)]
+                        if let Some(frame_cgroups) = super::cgroup::frame_cgroups() {
+                            frame_cgroups.retry_failed_reaps();
+                        }
                         self.collect_and_send_host_report().await?;
                         self.check_idle_action().await;
 

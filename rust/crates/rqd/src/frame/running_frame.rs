@@ -157,6 +157,29 @@ fn become_user(uid: u32, gid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What the child process of a contained launch does before exec: lead a session of its own,
+/// join the frame's cgroup through `procs_fd` (see [`cgroup::join`]) while still privileged,
+/// switch to `user` (uid, gid) when given, and only then move to `working_dir`.
+///
+/// Safe to call from a `pre_exec` closure: it only issues async-signal-safe syscalls and doesn't
+/// allocate.
+#[cfg(unix)]
+fn enter_contained_frame(
+    procs_fd: RawFd,
+    user: Option<(u32, u32)>,
+    working_dir: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    unsafe { libc::setsid() };
+    cgroup::join(procs_fd)?;
+    if let Some((uid, gid)) = user {
+        become_user(uid, gid)?;
+    }
+    if unsafe { libc::chdir(working_dir.as_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Appended to a snapshot's path while it is being written. A file left with this suffix is a
 /// snapshot whose write was interrupted.
 pub(super) const PARTIAL_SNAPSHOT_SUFFIX: &str = ".tmp";
@@ -898,7 +921,6 @@ impl RunningFrame {
 
         unsafe {
             cmd.envs(&self.env_vars)
-                .current_dir(&self.config.temp_path)
                 // An spawn job should be able to run independent of rqd.
                 // If this process dies, the process continues to write to its assigned file
                 // descriptor.
@@ -906,9 +928,13 @@ impl RunningFrame {
                 .stderr(Stdio::from_raw_fd(raw_stderr));
         }
 
+        // Prepared before the fork: a pre_exec closure must not allocate
+        let working_dir = std::ffi::CString::new(self.config.temp_path.as_bytes())
+            .map_err(|err| miette!("Invalid temp_path {}: {err}", self.config.temp_path))?;
         let cgroup_procs = self.open_cgroup_for_launch()?;
         match &cgroup_procs {
             None => {
+                cmd.current_dir(&self.config.temp_path);
                 unsafe {
                     cmd.pre_exec(|| {
                         libc::setsid();
@@ -922,20 +948,14 @@ impl RunningFrame {
             }
             Some(procs) => {
                 // The child joins the frame's cgroup before exec, so no process of the frame
-                // ever runs outside it. std applies `uid`/`gid` before running pre_exec
-                // closures, so the user switch is done here instead, after joining while still
-                // privileged.
+                // ever runs outside it. std applies `uid`/`gid` and `current_dir` before
+                // running pre_exec closures, so both are done in the closure instead: the user
+                // switch after joining while still privileged, and the chdir as the frame's
+                // user, as for a frame without a cgroup.
                 let procs_fd = procs.as_raw_fd();
                 let user = self.config.run_as_user.then_some((self.uid, self.gid));
                 unsafe {
-                    cmd.pre_exec(move || {
-                        libc::setsid();
-                        cgroup::join(procs_fd)?;
-                        match user {
-                            Some((uid, gid)) => become_user(uid, gid),
-                            None => Ok(()),
-                        }
-                    });
+                    cmd.pre_exec(move || enter_contained_frame(procs_fd, user, &working_dir));
                 }
             }
         }
@@ -1069,7 +1089,8 @@ impl RunningFrame {
     /// period ([`RunnerConfig::frame_cgroup_kill_grace`]) to exit on its own.
     #[cfg(unix)]
     async fn reap_cgroup(&self) -> Option<usize> {
-        let frame_cgroup = match cgroup::frame_cgroups()?.open(&self.launch_id) {
+        let frame_cgroups = cgroup::frame_cgroups()?;
+        let frame_cgroup = match frame_cgroups.open(&self.launch_id) {
             Ok(frame_cgroup) => frame_cgroup?,
             Err(err) => {
                 warn!("Failed to reap the cgroup of {self}. {err}");
@@ -1083,7 +1104,7 @@ impl RunningFrame {
         if let Some(deadline) = kill_deadline {
             frame_cgroup.wait_empty(deadline).await;
         }
-        match frame_cgroup.reap().await {
+        match frame_cgroups.reap(frame_cgroup).await {
             Ok(Some(0)) => None,
             Ok(Some(leftover)) => {
                 info!("Frame {self}: reaped {leftover} leftover processes");
@@ -1094,7 +1115,7 @@ impl RunningFrame {
                 None
             }
             Err(err) => {
-                warn!("Failed to reap the cgroup of {self}. {err}");
+                warn!("Failed to reap the cgroup of {self}, it will be retried. {err}");
                 None
             }
         }
@@ -2350,6 +2371,46 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn contained_frame_child_joins_its_cgroup_then_changes_dir() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let working_dir = dir.path().canonicalize().unwrap();
+        let procs_path = dir.path().join("cgroup.procs");
+        std::fs::write(&procs_path, "").unwrap();
+        let procs = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&procs_path)
+            .unwrap();
+        let procs_fd = procs.as_raw_fd();
+        let working_dir_c =
+            std::ffi::CString::new(working_dir.to_str().unwrap().as_bytes()).unwrap();
+
+        let mut command = std::process::Command::new("pwd");
+        unsafe {
+            command.pre_exec(move || super::enter_contained_frame(procs_fd, None, &working_dir_c));
+        }
+        let output = command.output().unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            working_dir.to_str().unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&procs_path).unwrap(), "0");
+
+        // A working dir the frame's user can't enter fails the launch
+        let missing = std::ffi::CString::new("/nonexistent/rqd/working/dir").unwrap();
+        let mut command = std::process::Command::new("pwd");
+        unsafe {
+            command.pre_exec(move || super::enter_contained_frame(procs_fd, None, &missing));
+        }
+        assert!(command.output().is_err());
     }
 
     #[tokio::test]

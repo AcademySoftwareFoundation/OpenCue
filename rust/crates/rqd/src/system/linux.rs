@@ -39,7 +39,7 @@ use uuid::Uuid;
 use crate::{
     config::MachineConfig,
     system::{
-        cgroup::{self, FrameCgroup, FrameCgroups},
+        cgroup::{self, FrameCgroup},
         reservation::ProcessorStructure,
     },
 };
@@ -60,8 +60,9 @@ pub struct LinuxSystem {
     session_processes: RwLock<HashMap<u32, Vec<u32>>>,
     monitored_sessions: DashSet<u32>,
     cached_processes: DashMap<u32, ProcessData>,
-    /// Set when frames are contained in cgroups (see `runner.frame_cgroups`).
-    frame_cgroups: Option<FrameCgroups>,
+    /// Stands in for the frame cgroups set up by `cgroup::init`.
+    #[cfg(test)]
+    test_frame_cgroups: Option<cgroup::FrameCgroups>,
 }
 
 /// Where the processes of a frame are found.
@@ -284,7 +285,8 @@ impl LinuxSystem {
             session_processes: RwLock::new(HashMap::new()),
             monitored_sessions: DashSet::new(),
             cached_processes: DashMap::new(),
-            frame_cgroups: cgroup::frame_cgroups().cloned(),
+            #[cfg(test)]
+            test_frame_cgroups: None,
         })
     }
 
@@ -942,7 +944,7 @@ impl LinuxSystem {
         if !launch.contained {
             return Membership::Session(pid);
         }
-        let Some(frame_cgroups) = &self.frame_cgroups else {
+        let Some(frame_cgroups) = self.frame_cgroups() else {
             return Membership::Gone;
         };
         match frame_cgroups.open(&launch.id) {
@@ -950,6 +952,17 @@ impl LinuxSystem {
             Ok(None) => Membership::Gone,
             Err(err) => Membership::Unknown(err),
         }
+    }
+}
+
+impl LinuxSystem {
+    /// The frame cgroups set up by `cgroup::init`. Read on every call, as launches do, so both
+    /// always agree on whether frames are contained.
+    fn frame_cgroups(&self) -> Option<&cgroup::FrameCgroups> {
+        #[cfg(test)]
+        return self.test_frame_cgroups.as_ref();
+        #[cfg(not(test))]
+        cgroup::frame_cgroups()
     }
 }
 
@@ -1714,7 +1727,7 @@ mod tests {
             fs::write(cgroup.join("cgroup.kill"), "").unwrap();
 
             let mut system = setup_test_system(4, 2, 1);
-            system.frame_cgroups = Some(FrameCgroups::at(frames.path()));
+            system.test_frame_cgroups = Some(FrameCgroups::at(frames.path()));
             (frames, system)
         }
 
@@ -1860,7 +1873,7 @@ mod tests {
             let not_a_dir = dir.path().join("frames");
             fs::write(&not_a_dir, "").unwrap();
             let mut system = setup_test_system(4, 2, 1);
-            system.frame_cgroups = Some(FrameCgroups::at(&not_a_dir));
+            system.test_frame_cgroups = Some(FrameCgroups::at(&not_a_dir));
 
             assert!(matches!(
                 system.membership(launch, unrelated.id()),
@@ -2067,7 +2080,7 @@ mod tests {
             session_processes: RwLock::new(HashMap::new()),
             monitored_sessions: DashSet::new(),
             cached_processes: DashMap::new(),
-            frame_cgroups: None,
+            test_frame_cgroups: None,
         }
     }
 }

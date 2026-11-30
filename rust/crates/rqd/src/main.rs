@@ -132,7 +132,7 @@ async fn async_main() -> miette::Result<()> {
             ),
             Ok(recovery) => match frame_cgroups.orphans(&recovery.claimed_launches) {
                 Ok(orphans) => {
-                    tokio::spawn(cgroup::reap_orphans(orphans));
+                    tokio::spawn(frame_cgroups.reap_orphans(orphans));
                 }
                 Err(err) => warn!("Failed to look for orphan frame cgroups. {err}"),
             },
