@@ -464,7 +464,7 @@ pub struct RunnerConfig {
     #[serde(with = "humantime_serde")]
     pub kill_monitor_timeout: Duration,
     pub force_kill_after_timeout: bool,
-    /// Contain each frame in its own cgroup (`<service>/frames/<frame_id>`), so every process
+    /// Contain each frame in its own cgroup (`<service>/frames/<launch_id>`), so every process
     /// it starts is accounted for and killed with it, including processes that leave its
     /// session, and whatever it leaves behind is killed when its wrapper exits.
     ///

@@ -1786,7 +1786,8 @@ impl RunningFrame {
                 Some(Ok(None)) | None => {}
                 Some(Err(err)) => {
                     warn!(
-                        "Snapshot {}: couldn't tell whether process {} runs in a frame cgroup,                         tracking it by session. {}",
+                        "Snapshot {}: couldn't tell whether process {} runs in a frame cgroup, \
+                         tracking it by session. {}",
                         frame, pid, err
                     );
                     frame.cgroup_unresolved = true;

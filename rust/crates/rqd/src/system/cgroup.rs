@@ -320,6 +320,7 @@ impl FrameCgroups {
         join_all(orphans.into_iter().map(|orphan| async move {
             let path = orphan.path.clone();
             match self.reap(orphan).await {
+                Ok(Some(0)) => info!("Removed empty orphan frame cgroup {}", path.display()),
                 Ok(Some(count)) => info!(
                     "Removed orphan frame cgroup {}, killed {count} leftover processes",
                     path.display()
