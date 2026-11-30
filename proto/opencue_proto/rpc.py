@@ -170,49 +170,52 @@ def _frame_message(payload):
 
 
 def _decompress_gzip_bounded(payload, max_length=None):
+    if not payload:
+        raise RpcError(StatusCode.INTERNAL, "Empty gzip payload")
     buf = bytearray()
     chunk_size = 65536
+    pos = 0
+    total_len = len(payload)
     try:
-        data = payload
-        while data:
+        while pos < total_len:
             decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-            offset = 0
-            while offset < len(data):
-                chunk = data[offset : offset + chunk_size]
-                offset += len(chunk)
-                max_chunk = (max_length + 1 - len(buf)) if max_length else 0
-                decompressed = decompressor.decompress(chunk, max_chunk)
-                buf.extend(decompressed)
-                if max_length and len(buf) > max_length:
-                    raise RpcError(
-                        StatusCode.RESOURCE_EXHAUSTED,
-                        "Decompressed message larger than max (%d vs. %d)"
-                        % (len(buf), max_length),
+            while pos < total_len and not decompressor.eof:
+                chunk = payload[pos : pos + chunk_size]
+                pos += len(chunk)
+                pending = chunk
+                while pending and not decompressor.eof:
+                    max_chunk = (
+                        (max_length + 1 - len(buf)) if max_length is not None else 0
                     )
-            unconsumed = decompressor.unconsumed_tail
-            while unconsumed:
-                max_chunk = (max_length + 1 - len(buf)) if max_length else 0
-                decompressed = decompressor.decompress(unconsumed, max_chunk)
-                buf.extend(decompressed)
-                if max_length and len(buf) > max_length:
-                    raise RpcError(
-                        StatusCode.RESOURCE_EXHAUSTED,
-                        "Decompressed message larger than max (%d vs. %d)"
-                        % (len(buf), max_length),
-                    )
-                if not decompressed:
-                    break
-                unconsumed = decompressor.unconsumed_tail
-            buf.extend(decompressor.flush())
-            if max_length and len(buf) > max_length:
-                raise RpcError(
-                    StatusCode.RESOURCE_EXHAUSTED,
-                    "Decompressed message larger than max (%d vs. %d)"
-                    % (len(buf), max_length),
-                )
+                    decompressed = decompressor.decompress(pending, max_chunk)
+                    buf.extend(decompressed)
+                    if max_length is not None and len(buf) > max_length:
+                        raise RpcError(
+                            StatusCode.RESOURCE_EXHAUSTED,
+                            "Decompressed message larger than max (%d vs. %d)"
+                            % (len(buf), max_length),
+                        )
+                    pending = decompressor.unconsumed_tail
+                    if pending and not decompressed:
+                        break
             if not decompressor.eof:
-                raise RpcError(StatusCode.INTERNAL, "Incomplete gzip stream")
-            data = decompressor.unused_data
+                max_chunk = (
+                    (max_length + 1 - len(buf)) if max_length is not None else 0
+                )
+                buf.extend(
+                    decompressor.flush(max_chunk)
+                    if max_length is not None
+                    else decompressor.flush()
+                )
+                if max_length is not None and len(buf) > max_length:
+                    raise RpcError(
+                        StatusCode.RESOURCE_EXHAUSTED,
+                        "Decompressed message larger than max (%d vs. %d)"
+                        % (len(buf), max_length),
+                    )
+                if not decompressor.eof:
+                    raise RpcError(StatusCode.INTERNAL, "Incomplete gzip stream")
+            pos -= len(decompressor.unused_data)
         return bytes(buf)
     except zlib.error as exc:
         raise RpcError(StatusCode.INTERNAL, "Corrupted gzip payload: %s" % exc)
@@ -224,7 +227,7 @@ def _unframe_message(data, encoding=None, max_length=None):
             StatusCode.INTERNAL, "Incomplete gRPC frame (%d bytes)" % len(data)
         )
     compressed, length = struct.unpack(">BI", data[:5])
-    if max_length and (0 < max_length < length):
+    if max_length is not None and compressed == 0 and length > max_length:
         raise RpcError(
             StatusCode.RESOURCE_EXHAUSTED,
             "Received message larger than max (%d vs. %d)" % (length, max_length),
@@ -361,7 +364,7 @@ class _Http2ClientConnection(object):
         reused=False,
     ):
         """Executes an RPC call over HTTP/2."""
-        if max_send_length and (0 < max_send_length < len(payload)):
+        if max_send_length is not None and len(payload) > max_send_length:
             raise RpcError(
                 StatusCode.RESOURCE_EXHAUSTED,
                 "Sent message larger than max (%d vs. %d)"
@@ -411,6 +414,7 @@ class _Http2ClientConnection(object):
         cumulative_recv_len = 0
         stream_ended = False
         stream_reset = None
+        request_ended = False
 
         def _process_events(events):
             nonlocal stream_ended, stream_reset, received_any, cumulative_recv_len
@@ -427,7 +431,7 @@ class _Http2ClientConnection(object):
                 ):
                     received_any = True
                     if event.data:
-                        if max_recv_length and (
+                        if max_recv_length is not None and (
                             cumulative_recv_len + len(event.data)
                         ) > (max_recv_length + 5):
                             try:
@@ -500,15 +504,20 @@ class _Http2ClientConnection(object):
                 try:
                     self._flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
+                    self.closed = True
                     break
                 offset += chunk_size
+                if end:
+                    request_ended = True
 
             if total == 0 and not stream_ended:
                 self._conn.end_stream(stream_id)
                 try:
                     self._flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
-                    pass
+                    self.closed = True
+                else:
+                    request_ended = True
 
             while not stream_ended:
                 _process_events(self._read_events(deadline))
@@ -523,9 +532,7 @@ class _Http2ClientConnection(object):
             h2.exceptions.H2Error,
         ) as exc:
             self.closed = True
-            if (
-                trailing_headers or "grpc-status" in initial_headers
-            ) and not stream_ended:
+            if trailing_headers and not stream_ended:
                 stream_ended = True
             elif reused and not received_any:
                 raise _StaleConnectionError(str(exc))
@@ -539,6 +546,20 @@ class _Http2ClientConnection(object):
             if reused and not received_any:
                 raise _StaleConnectionError(str(exc))
             raise RpcError(StatusCode.UNAVAILABLE, str(exc))
+
+        if (
+            stream_ended
+            and not request_ended
+            and stream_reset is None
+            and not self.closed
+        ):
+            try:
+                self._conn.reset_stream(
+                    stream_id, error_code=h2.errors.ErrorCodes.CANCEL
+                )
+                self._flush()
+            except (OSError, h2.exceptions.H2Error):
+                self.closed = True
 
         if (
             stream_reset is not None
@@ -670,10 +691,11 @@ class Http2Channel(object):
         if options:
             for key, value in options:
                 if key == "grpc.max_send_message_length":
-                    self._max_send_length = int(value)
+                    val = int(value)
+                    self._max_send_length = val if val >= 0 else None
                 elif key == "grpc.max_receive_message_length":
                     val = int(value)
-                    self._max_recv_length = val if val >= 0 else None
+                    self._max_recv_length = val if val > 0 else None
         self._max_pool_size = max_pool_size
         self._pool = deque()
         self._active = set()
@@ -927,6 +949,20 @@ class _ServerConnectionHandler(object):
         if out:
             self._sock.sendall(out)
 
+    def _send_http_error(self, stream_id, http_status):
+        with self._write_lock:
+            if self._closed or stream_id in self._reset_streams:
+                return
+            headers = [(":status", str(int(http_status)))]
+            try:
+                self._conn.send_headers(stream_id, headers, end_stream=True)
+                self._flush_locked()
+            except h2.exceptions.StreamClosedError:
+                if stream_id in self._active_stream_ids:
+                    self._reset_streams.add(stream_id)
+            except (OSError, h2.exceptions.H2Error):
+                self._closed = True
+
     def _send_trailers_only_locked(self, stream_id, status_code, message=""):
         if self._closed or stream_id in self._reset_streams:
             return
@@ -941,7 +977,8 @@ class _ServerConnectionHandler(object):
             self._conn.send_headers(stream_id, headers, end_stream=True)
             self._flush_locked()
         except h2.exceptions.StreamClosedError:
-            self._reset_streams.add(stream_id)
+            if stream_id in self._active_stream_ids:
+                self._reset_streams.add(stream_id)
         except (OSError, h2.exceptions.H2Error):
             self._closed = True
 
@@ -1019,7 +1056,7 @@ class _ServerConnectionHandler(object):
     def _dispatch_rpc(self, stream_id, headers, body, deadline=None):
         try:
             with self._write_lock:
-                if stream_id in self._reset_streams:
+                if self._closed or stream_id in self._reset_streams:
                     return
 
             if self._server.is_stopped:
@@ -1045,11 +1082,7 @@ class _ServerConnectionHandler(object):
 
             content_type = headers.get("content-type", "")
             if not content_type.startswith("application/grpc"):
-                self._send_trailers_only(
-                    stream_id,
-                    StatusCode.UNKNOWN,
-                    "Unsupported media type: %s" % content_type,
-                )
+                self._send_http_error(stream_id, 415)
                 return
 
             path = headers.get(":path", "")
@@ -1118,7 +1151,7 @@ class _ServerConnectionHandler(object):
                 self._conn.initiate_connection()
                 self._flush_locked()
 
-            while not self._server.is_stopped and not self._closed:
+            while not self._server.is_closing and not self._closed:
                 try:
                     raw = self._sock.recv(65536)
                 except socket.timeout:
@@ -1156,7 +1189,7 @@ class _ServerConnectionHandler(object):
                             if stream is not None and not stream.get("rejected"):
                                 if event.data:
                                     max_len = self._server._max_recv_length
-                                    if max_len and (
+                                    if max_len is not None and (
                                         stream["bytes_received"] + len(event.data)
                                     ) > (max_len + 5):
                                         stream["rejected"] = True
@@ -1179,15 +1212,22 @@ class _ServerConnectionHandler(object):
                         elif isinstance(event, h2.events.StreamEnded):
                             stream = self._streams.pop(event.stream_id, None)
                             if stream is not None and not stream.get("rejected"):
-                                self._active_stream_ids.add(event.stream_id)
-                                pending_dispatches.append(
-                                    (
+                                if self._server.is_stopped:
+                                    self._send_trailers_only_locked(
                                         event.stream_id,
-                                        stream["headers"],
-                                        b"".join(stream["chunks"]),
-                                        stream["deadline"],
+                                        StatusCode.UNAVAILABLE,
+                                        "Server is stopping",
                                     )
-                                )
+                                else:
+                                    self._active_stream_ids.add(event.stream_id)
+                                    pending_dispatches.append(
+                                        (
+                                            event.stream_id,
+                                            stream["headers"],
+                                            b"".join(stream["chunks"]),
+                                            stream["deadline"],
+                                        )
+                                    )
                         elif isinstance(event, h2.events.StreamReset):
                             self._streams.pop(event.stream_id, None)
                             if event.stream_id in self._active_stream_ids:
@@ -1270,6 +1310,7 @@ class Http2Server(object):
         self._listen_socks = []
         self._bound_ports = []
         self._stop_event = threading.Event()
+        self._close_event = threading.Event()
         self._accept_threads = []
         self._conn_handlers = set()
         self._conn_lock = threading.Lock()
@@ -1281,6 +1322,11 @@ class Http2Server(object):
     def is_stopped(self):
         """Returns whether the server has been requested to stop."""
         return self._stop_event.is_set()
+
+    @property
+    def is_closing(self):
+        """Returns whether the server has finished draining and is closing connections."""
+        return self._close_event.is_set()
 
     def active_calls_increment(self):
         """Increments active running RPC dispatch count."""
@@ -1388,6 +1434,7 @@ class Http2Server(object):
     def start(self):
         """Starts listener accept threads."""
         self._stop_event.clear()
+        self._close_event.clear()
         for listen_sock in self._listen_socks:
             thread = threading.Thread(
                 target=self._accept_loop, args=(listen_sock,), daemon=True
@@ -1413,6 +1460,7 @@ class Http2Server(object):
                         break
                     self._calls_zero_cond.wait(timeout=min(0.2, remaining))
 
+        self._close_event.set()
         with self._conn_lock:
             handlers = list(self._conn_handlers)
         for handler in handlers:

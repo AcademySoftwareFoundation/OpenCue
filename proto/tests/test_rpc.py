@@ -21,6 +21,7 @@ from __future__ import division
 from __future__ import print_function
 
 from concurrent import futures
+import gzip
 import socket
 import struct
 import sys
@@ -99,7 +100,10 @@ class _MiniHttp2GrpcServer(object):
                 out = conn.data_to_send()
                 if out:
                     conn_sock.sendall(out)
-                more = conn_sock.recv(65536)
+                try:
+                    more = conn_sock.recv(65536)
+                except socket.timeout:
+                    continue
                 if not more:
                     return
                 for ev2 in conn.receive_data(more):
@@ -350,6 +354,273 @@ class RpcTransportTests(unittest.TestCase):
         finally:
             channel.close()
             srv.stop()
+
+    def test_zero_max_message_length_limits(self):
+        with self.assertRaises(rpc.RpcError) as ctx:
+            rpc._unframe_message(struct.pack(">BI", 0, 1) + b"x", max_length=0)
+        self.assertEqual(rpc.StatusCode.RESOURCE_EXHAUSTED, ctx.exception.code())
+        self.assertEqual(b"", rpc._unframe_message(struct.pack(">BI", 0, 0), max_length=0))
+
+        with self.assertRaises(rpc.RpcError) as gzip_ctx:
+            rpc._unframe_message(
+                struct.pack(">BI", 1, len(gzip.compress(b"x"))) + gzip.compress(b"x"),
+                encoding="gzip",
+                max_length=0,
+            )
+        self.assertEqual(rpc.StatusCode.RESOURCE_EXHAUSTED, gzip_ctx.exception.code())
+        empty_gz = gzip.compress(b"")
+        self.assertEqual(
+            b"",
+            rpc._unframe_message(
+                struct.pack(">BI", 1, len(empty_gz)) + empty_gz,
+                encoding="gzip",
+                max_length=0,
+            ),
+        )
+
+    def test_gzip_decompression_validation_and_multi_member(self):
+        with self.assertRaises(rpc.RpcError) as empty_ctx:
+            rpc._unframe_message(struct.pack(">BI", 1, 0), encoding="gzip")
+        self.assertEqual(rpc.StatusCode.INTERNAL, empty_ctx.exception.code())
+
+        part1 = gzip.compress(b"a" * 70000)
+        part2 = gzip.compress(b"")
+        part3 = gzip.compress(b"b" * 70000)
+        combined = part1 + part2 + part3
+        self.assertEqual(
+            (b"a" * 70000) + (b"b" * 70000),
+            rpc._decompress_gzip_bounded(combined, max_length=140000),
+        )
+        with self.assertRaises(rpc.RpcError) as limit_ctx:
+            rpc._decompress_gzip_bounded(combined, max_length=139999)
+        self.assertEqual(rpc.StatusCode.RESOURCE_EXHAUSTED, limit_ctx.exception.code())
+
+    def test_initial_grpc_status_without_end_stream_not_success(self):
+        def accept_one(listen_sock):
+            conn_sock, _ = listen_sock.accept()
+            conn = h2.connection.H2Connection(
+                config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+            )
+            conn.initiate_connection()
+            conn_sock.sendall(conn.data_to_send())
+            stream_id = None
+            while stream_id is None:
+                raw = conn_sock.recv(65536)
+                for ev in conn.receive_data(raw):
+                    if isinstance(ev, h2.events.RequestReceived):
+                        stream_id = ev.stream_id
+                out = conn.data_to_send()
+                if out:
+                    conn_sock.sendall(out)
+            conn.send_headers(
+                stream_id,
+                [(":status", "200"), ("content-type", "application/grpc"), ("grpc-status", "0")],
+                end_stream=False,
+            )
+            resp = cue_pb2.CueGetSystemStatsResponse().SerializeToString()
+            conn.send_data(stream_id, struct.pack(">BI", 0, len(resp)) + resp, end_stream=False)
+            conn_sock.sendall(conn.data_to_send())
+            conn_sock.close()
+
+        lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(4)
+        port = lsock.getsockname()[1]
+        t = threading.Thread(target=accept_one, args=(lsock,), daemon=True)
+        t.start()
+        channel = rpc.insecure_channel("127.0.0.1:%d" % port)
+        try:
+            stub = _CueStub(channel)
+            with self.assertRaises(rpc.RpcError) as ctx:
+                stub.GetSystemStats(cue_pb2.CueGetSystemStatsRequest(), timeout=5)
+            self.assertEqual(rpc.StatusCode.UNAVAILABLE, ctx.exception.code())
+        finally:
+            channel.close()
+            lsock.close()
+            t.join(timeout=1.0)
+
+    def test_early_response_closes_unfinished_upload_stream(self):
+        received_rst = threading.Event()
+
+        def accept_one(listen_sock):
+            conn_sock, _ = listen_sock.accept()
+            conn_sock.settimeout(2.0)
+            conn = h2.connection.H2Connection(
+                config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+            )
+            conn.initiate_connection()
+            conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 1024})
+            conn_sock.sendall(conn.data_to_send())
+            responded = False
+            while not received_rst.is_set():
+                try:
+                    raw = conn_sock.recv(65536)
+                except socket.timeout:
+                    break
+                if not raw:
+                    break
+                for ev in conn.receive_data(raw):
+                    if isinstance(ev, h2.events.DataReceived) and not responded:
+                        responded = True
+                        conn.send_headers(
+                            ev.stream_id,
+                            [
+                                (":status", "200"),
+                                ("content-type", "application/grpc"),
+                                ("grpc-status", str(int(rpc.StatusCode.PERMISSION_DENIED))),
+                                ("grpc-message", "denied"),
+                            ],
+                            end_stream=True,
+                        )
+                    elif isinstance(ev, h2.events.StreamReset):
+                        received_rst.set()
+                out = conn.data_to_send()
+                if out:
+                    conn_sock.sendall(out)
+            conn_sock.close()
+
+        lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(4)
+        port = lsock.getsockname()[1]
+        t = threading.Thread(target=accept_one, args=(lsock,), daemon=True)
+        t.start()
+        channel = rpc.insecure_channel("127.0.0.1:%d" % port)
+        try:
+            stub = _HostStub(channel)
+            req = host_pb2.HostGetHostsRequest()
+            req.r.hosts.extend(["h-%04d-%s" % (i, "y" * 200) for i in range(450)])
+            with self.assertRaises(rpc.RpcError) as ctx:
+                stub.GetHosts(req, timeout=5)
+            self.assertEqual(rpc.StatusCode.PERMISSION_DENIED, ctx.exception.code())
+            self.assertTrue(received_rst.wait(timeout=2.0))
+        finally:
+            channel.close()
+            lsock.close()
+            t.join(timeout=1.0)
+
+    def test_server_http_415_and_graceful_stop_and_zero_limits(self):
+        class _Servicer(object):
+            def __init__(self):
+                self.started = threading.Event()
+                self.release = threading.Event()
+
+            def GetSystemStats(self, _request, _ctx):
+                self.started.set()
+                self.release.wait(timeout=3.0)
+                return cue_pb2.CueGetSystemStatsResponse(
+                    stats=cue_pb2.SystemStats(booked_procs=99)
+                )
+
+            def GetHosts(self, _request, _ctx):
+                return host_pb2.HostGetHostsResponse()
+
+        servicer = _Servicer()
+        pool = futures.ThreadPoolExecutor(max_workers=4)
+        srv = rpc.server(pool, options=[("grpc.max_receive_message_length", 0)])
+        srv.add_service(cue_pb2, "CueInterface", servicer)
+        srv.add_service(host_pb2, "HostInterface", servicer)
+        port = srv.add_insecure_port("127.0.0.1:0")
+        srv.start()
+
+        channel = rpc.insecure_channel(
+            "127.0.0.1:%d" % port,
+            options=[
+                ("grpc.max_send_message_length", 0),
+                ("grpc.max_receive_message_length", 0),
+            ],
+        )
+        channel2 = rpc.insecure_channel("127.0.0.1:%d" % port)
+        try:
+            # Empty message allowed when max message length == 0; non-empty rejected.
+            host_stub = _HostStub(channel)
+            host_stub.GetHosts(host_pb2.HostGetHostsRequest(), timeout=5)
+            host_stub2 = _HostStub(channel2)
+            host_stub2.GetHosts(host_pb2.HostGetHostsRequest(), timeout=5)
+            bad_req = host_pb2.HostGetHostsRequest()
+            bad_req.r.hosts.append("abc")
+            with self.assertRaises(rpc.RpcError) as send_err:
+                host_stub.GetHosts(bad_req, timeout=5)
+            self.assertEqual(rpc.StatusCode.RESOURCE_EXHAUSTED, send_err.exception.code())
+
+            # Unsupported content-type returns HTTP 415.
+            raw_sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                h2c = h2.connection.H2Connection(
+                    config=h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
+                )
+                h2c.initiate_connection()
+                h2c.send_headers(
+                    1,
+                    [
+                        (":method", "POST"),
+                        (":path", "/cue.CueInterface/GetSystemStats"),
+                        (":scheme", "http"),
+                        (":authority", "127.0.0.1:%d" % port),
+                        ("content-type", "application/json"),
+                    ],
+                    end_stream=True,
+                )
+                raw_sock.sendall(h2c.data_to_send())
+                resp_status = None
+                resp_ended = False
+                while not resp_ended:
+                    events = h2c.receive_data(raw_sock.recv(65536))
+                    for ev in events:
+                        if isinstance(ev, h2.events.ResponseReceived):
+                            resp_status = dict(ev.headers).get(":status")
+                        elif isinstance(ev, h2.events.StreamEnded):
+                            resp_ended = True
+                    out = h2c.data_to_send()
+                    if out:
+                        raw_sock.sendall(out)
+                self.assertEqual("415", resp_status)
+            finally:
+                raw_sock.close()
+
+            # Graceful stop keeps reader alive for in-flight RPC and rejects new dispatches.
+            cue_stub = _CueStub(channel)
+            inflight_result = []
+            inflight_err = []
+
+            def run_inflight():
+                try:
+                    inflight_result.append(
+                        cue_stub.GetSystemStats(cue_pb2.CueGetSystemStatsRequest(), timeout=5)
+                    )
+                except Exception as exc:  # pylint: disable=broad-except
+                    inflight_err.append(exc)
+
+            t_call = threading.Thread(target=run_inflight, daemon=True)
+            t_call.start()
+            self.assertTrue(servicer.started.wait(timeout=2.0))
+
+            stop_done = threading.Event()
+
+            def run_stop():
+                srv.stop(grace=2.0)
+                stop_done.set()
+
+            t_stop = threading.Thread(target=run_stop, daemon=True)
+            t_stop.start()
+            time.sleep(0.6)  # Longer than 0.5s socket timeout to verify reader stays open
+
+            with self.assertRaises(rpc.RpcError) as stop_reject:
+                host_stub2.GetHosts(host_pb2.HostGetHostsRequest(), timeout=5)
+            self.assertEqual(rpc.StatusCode.UNAVAILABLE, stop_reject.exception.code())
+
+            servicer.release.set()
+            t_call.join(timeout=2.0)
+            t_stop.join(timeout=2.0)
+            self.assertTrue(stop_done.is_set())
+            self.assertEqual([], inflight_err)
+            self.assertEqual(99, inflight_result[0].stats.booked_procs)
+        finally:
+            servicer.release.set()
+            channel.close()
+            channel2.close()
+            srv.stop(grace=0)
+            pool.shutdown(wait=True)
 
 
 if __name__ == "__main__":
