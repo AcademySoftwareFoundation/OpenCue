@@ -408,6 +408,7 @@ class _Http2ClientConnection(object):
                         headers.append((key_str, str(val)))
 
         initial_headers = {}
+        initial_headers_ended = False
         trailing_headers = {}
         received_any = False
         data_chunks = []
@@ -417,7 +418,7 @@ class _Http2ClientConnection(object):
         request_ended = False
 
         def _process_events(events):
-            nonlocal stream_ended, stream_reset, received_any, cumulative_recv_len
+            nonlocal stream_ended, stream_reset, received_any, cumulative_recv_len, initial_headers_ended
             for event in events:
                 if (
                     isinstance(event, h2.events.ResponseReceived)
@@ -425,6 +426,8 @@ class _Http2ClientConnection(object):
                 ):
                     received_any = True
                     initial_headers.update(_decode_headers(event.headers))
+                    if getattr(event, "stream_ended", None) is not None:
+                        initial_headers_ended = True
                 elif (
                     isinstance(event, h2.events.DataReceived)
                     and event.stream_id == stream_id
@@ -561,11 +564,10 @@ class _Http2ClientConnection(object):
             except (OSError, h2.exceptions.H2Error):
                 self.closed = True
 
-        if (
-            stream_reset is not None
-            and not trailing_headers
-            and "grpc-status" not in initial_headers
-        ):
+        has_terminal_status = "grpc-status" in trailing_headers or (
+            initial_headers_ended and "grpc-status" in initial_headers
+        )
+        if stream_reset is not None and not has_terminal_status:
             if stream_reset == h2.errors.ErrorCodes.CANCEL:
                 raise RpcError(StatusCode.CANCELLED, "Stream cancelled")
             if stream_reset == h2.errors.ErrorCodes.REFUSED_STREAM:
@@ -576,12 +578,15 @@ class _Http2ClientConnection(object):
                 StatusCode.INTERNAL, "HTTP/2 stream reset: %s" % stream_reset
             )
 
-        raw_status = trailing_headers.get(
-            "grpc-status", initial_headers.get("grpc-status")
-        )
-        raw_message = trailing_headers.get(
-            "grpc-message", initial_headers.get("grpc-message", "")
-        )
+        if "grpc-status" in trailing_headers:
+            raw_status = trailing_headers.get("grpc-status")
+            raw_message = trailing_headers.get("grpc-message", "")
+        elif initial_headers_ended:
+            raw_status = initial_headers.get("grpc-status")
+            raw_message = initial_headers.get("grpc-message", "")
+        else:
+            raw_status = None
+            raw_message = trailing_headers.get("grpc-message", "")
         grpc_message = unquote(raw_message) if raw_message else ""
 
         content_type = initial_headers.get("content-type", "")
@@ -695,7 +700,7 @@ class Http2Channel(object):
                     self._max_send_length = val if val >= 0 else None
                 elif key == "grpc.max_receive_message_length":
                     val = int(value)
-                    self._max_recv_length = val if val > 0 else None
+                    self._max_recv_length = val if val >= 0 else None
         self._max_pool_size = max_pool_size
         self._pool = deque()
         self._active = set()
@@ -949,19 +954,22 @@ class _ServerConnectionHandler(object):
         if out:
             self._sock.sendall(out)
 
+    def _send_http_error_locked(self, stream_id, http_status):
+        if self._closed or stream_id in self._reset_streams:
+            return
+        headers = [(":status", str(int(http_status)))]
+        try:
+            self._conn.send_headers(stream_id, headers, end_stream=True)
+            self._flush_locked()
+        except h2.exceptions.StreamClosedError:
+            if stream_id in self._active_stream_ids:
+                self._reset_streams.add(stream_id)
+        except (OSError, h2.exceptions.H2Error):
+            self._closed = True
+
     def _send_http_error(self, stream_id, http_status):
         with self._write_lock:
-            if self._closed or stream_id in self._reset_streams:
-                return
-            headers = [(":status", str(int(http_status)))]
-            try:
-                self._conn.send_headers(stream_id, headers, end_stream=True)
-                self._flush_locked()
-            except h2.exceptions.StreamClosedError:
-                if stream_id in self._active_stream_ids:
-                    self._reset_streams.add(stream_id)
-            except (OSError, h2.exceptions.H2Error):
-                self._closed = True
+            self._send_http_error_locked(stream_id, http_status)
 
     def _send_trailers_only_locked(self, stream_id, status_code, message=""):
         if self._closed or stream_id in self._reset_streams:
@@ -1177,11 +1185,19 @@ class _ServerConnectionHandler(object):
                                 if timeout_val is not None
                                 else None
                             )
+                            method = hdrs.get(":method", "")
+                            content_type = hdrs.get("content-type", "")
+                            rejected = False
+                            if method == "POST" and not content_type.startswith(
+                                "application/grpc"
+                            ):
+                                rejected = True
+                                self._send_http_error_locked(event.stream_id, 415)
                             self._streams[event.stream_id] = {
                                 "headers": hdrs,
                                 "chunks": [],
                                 "bytes_received": 0,
-                                "rejected": False,
+                                "rejected": rejected,
                                 "deadline": deadline,
                             }
                         elif isinstance(event, h2.events.DataReceived):

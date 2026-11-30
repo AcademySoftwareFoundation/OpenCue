@@ -298,8 +298,9 @@ class Network(object):
             if len(cuebots) == 0:
                 raise rqd.rqexceptions.RqdException("CUEBOT_HOSTNAME is empty")
             shuffle(cuebots)
-            self.channel = rpc.insecure_channel('%s:%s' % (cuebots[0],
-                                                                 rqd.rqconstants.CUEBOT_GRPC_PORT))
+            self.channel = rpc.insecure_channel(
+                '%s:%s' % (cuebots[0], rqd.rqconstants.CUEBOT_GRPC_PORT),
+                options=[('grpc.max_receive_message_length', 4 * 1024 * 1024)])
             self.channel = rpc.intercept_channel(self.channel, *interceptors)
             atexit.register(self.closeChannel)
 

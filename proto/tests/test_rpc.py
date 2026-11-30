@@ -32,6 +32,7 @@ from urllib.parse import quote
 
 import h2.config
 import h2.connection
+import h2.errors
 import h2.events
 import h2.exceptions
 
@@ -439,6 +440,58 @@ class RpcTransportTests(unittest.TestCase):
             lsock.close()
             t.join(timeout=1.0)
 
+    def test_initial_grpc_status_without_end_stream_reset_and_no_trailers(self):
+        def accept_mode(listen_sock, mode):
+            conn_sock, _ = listen_sock.accept()
+            conn = h2.connection.H2Connection(
+                config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+            )
+            conn.initiate_connection()
+            conn_sock.sendall(conn.data_to_send())
+            stream_id = None
+            while stream_id is None:
+                raw = conn_sock.recv(65536)
+                for ev in conn.receive_data(raw):
+                    if isinstance(ev, h2.events.RequestReceived):
+                        stream_id = ev.stream_id
+                out = conn.data_to_send()
+                if out:
+                    conn_sock.sendall(out)
+            conn.send_headers(
+                stream_id,
+                [(":status", "200"), ("content-type", "application/grpc"), ("grpc-status", "0")],
+                end_stream=False,
+            )
+            resp = cue_pb2.CueGetSystemStatsResponse().SerializeToString()
+            if mode == "end_without_trailers":
+                conn.send_data(stream_id, struct.pack(">BI", 0, len(resp)) + resp, end_stream=True)
+            else:
+                conn.reset_stream(stream_id, error_code=h2.errors.ErrorCodes.CANCEL)
+            conn_sock.sendall(conn.data_to_send())
+            time.sleep(0.05)
+            conn_sock.close()
+
+        for mode, expected_code in (
+            ("end_without_trailers", rpc.StatusCode.INTERNAL),
+            ("reset_after_initial_status", rpc.StatusCode.CANCELLED),
+        ):
+            lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            lsock.bind(("127.0.0.1", 0))
+            lsock.listen(4)
+            port = lsock.getsockname()[1]
+            t = threading.Thread(target=accept_mode, args=(lsock, mode), daemon=True)
+            t.start()
+            channel = rpc.insecure_channel("127.0.0.1:%d" % port)
+            try:
+                stub = _CueStub(channel)
+                with self.assertRaises(rpc.RpcError) as ctx:
+                    stub.GetSystemStats(cue_pb2.CueGetSystemStatsRequest(), timeout=5)
+                self.assertEqual(expected_code, ctx.exception.code())
+            finally:
+                channel.close()
+                lsock.close()
+                t.join(timeout=1.0)
+
     def test_early_response_closes_unfinished_upload_stream(self):
         received_rst = threading.Event()
 
@@ -543,7 +596,14 @@ class RpcTransportTests(unittest.TestCase):
                 host_stub.GetHosts(bad_req, timeout=5)
             self.assertEqual(rpc.StatusCode.RESOURCE_EXHAUSTED, send_err.exception.code())
 
-            # Unsupported content-type returns HTTP 415.
+            servicer.release.set()
+            with self.assertRaises(rpc.RpcError) as recv_err:
+                _CueStub(channel).GetSystemStats(cue_pb2.CueGetSystemStatsRequest(), timeout=5)
+            self.assertEqual(rpc.StatusCode.RESOURCE_EXHAUSTED, recv_err.exception.code())
+            servicer.started.clear()
+            servicer.release.clear()
+
+            # Unsupported content-type returns HTTP 415 even with body exceeding zero limit.
             raw_sock = socket.create_connection(("127.0.0.1", port), timeout=5)
             try:
                 h2c = h2.connection.H2Connection(
@@ -559,13 +619,20 @@ class RpcTransportTests(unittest.TestCase):
                         (":authority", "127.0.0.1:%d" % port),
                         ("content-type", "application/json"),
                     ],
-                    end_stream=True,
+                    end_stream=False,
                 )
+                h2c.send_data(1, b'{"invalid": "media_type"}', end_stream=True)
                 raw_sock.sendall(h2c.data_to_send())
                 resp_status = None
                 resp_ended = False
                 while not resp_ended:
-                    events = h2c.receive_data(raw_sock.recv(65536))
+                    chunk = raw_sock.recv(65536)
+                    if not chunk:
+                        self.fail(
+                            "Unexpected EOF before END_STREAM (observed status=%r)"
+                            % (resp_status,)
+                        )
+                    events = h2c.receive_data(chunk)
                     for ev in events:
                         if isinstance(ev, h2.events.ResponseReceived):
                             resp_status = dict(ev.headers).get(":status")
@@ -579,7 +646,7 @@ class RpcTransportTests(unittest.TestCase):
                 raw_sock.close()
 
             # Graceful stop keeps reader alive for in-flight RPC and rejects new dispatches.
-            cue_stub = _CueStub(channel)
+            cue_stub = _CueStub(channel2)
             inflight_result = []
             inflight_err = []
 
@@ -594,6 +661,8 @@ class RpcTransportTests(unittest.TestCase):
             t_call = threading.Thread(target=run_inflight, daemon=True)
             t_call.start()
             self.assertTrue(servicer.started.wait(timeout=2.0))
+            # Open a second pooled connection on channel2 before stopping the listener.
+            host_stub2.GetHosts(host_pb2.HostGetHostsRequest(), timeout=5)
 
             stop_done = threading.Event()
 
@@ -603,11 +672,16 @@ class RpcTransportTests(unittest.TestCase):
 
             t_stop = threading.Thread(target=run_stop, daemon=True)
             t_stop.start()
-            time.sleep(0.6)  # Longer than 0.5s socket timeout to verify reader stays open
+            stop_deadline = time.monotonic() + 2.0
+            while not srv.is_stopped and time.monotonic() < stop_deadline:
+                time.sleep(0.01)
+            self.assertTrue(srv.is_stopped)
+            self.assertFalse(srv.is_closing)
 
             with self.assertRaises(rpc.RpcError) as stop_reject:
                 host_stub2.GetHosts(host_pb2.HostGetHostsRequest(), timeout=5)
             self.assertEqual(rpc.StatusCode.UNAVAILABLE, stop_reject.exception.code())
+            self.assertEqual("Server is stopping", stop_reject.exception.details())
 
             servicer.release.set()
             t_call.join(timeout=2.0)

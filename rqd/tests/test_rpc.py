@@ -145,6 +145,18 @@ class RqRpcIntegrationTests(unittest.TestCase):
             )
         self.assertEqual(rpc.StatusCode.NOT_FOUND, ctx.exception.code())
 
+    def test_network_cuebot_channel_receive_limit(self):
+        net = rqd.rqnetwork.Network(mock.MagicMock())
+        with mock.patch("opencue_proto.rpc.insecure_channel") as mock_channel, \
+                mock.patch("rqd.rqnetwork.atexit.register"):
+            getattr(net, "_Network__getChannel")()
+        mock_channel.assert_called_once()
+        _, kwargs = mock_channel.call_args
+        self.assertEqual(
+            [("grpc.max_receive_message_length", 4 * 1024 * 1024)],
+            kwargs.get("options"),
+        )
+
     def test_rqd_modules_work_without_grpc(self):
         with mock.patch.dict(sys.modules, {"grpc": None}):
             self.assertIsNone(sys.modules.get("grpc"))
