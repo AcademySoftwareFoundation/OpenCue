@@ -81,7 +81,7 @@ class LayerMonitorTreeMenuTests(unittest.TestCase):
             for i, stats in enumerate(layerStats)]
         shownMenus = []
 
-        class RecordingMenu(qtpy.QtWidgets.QMenu):
+        class RecordingMenu(qtpy.QtWidgets.QMenu):  # pylint: disable=too-few-public-methods
             """Records the menu instead of showing it."""
             def exec_(self, *_):  # pylint: disable=arguments-differ
                 shownMenus.append(self)
