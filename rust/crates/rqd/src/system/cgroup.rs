@@ -20,6 +20,10 @@
 //! <service>/frames/<launch_id>  one cgroup per frame launch
 //! ```
 //!
+//! `Delegate=yes` is required and rqd doesn't verify it: running as root, it can create
+//! `<service>/frames` either way. Without delegation systemd still owns the subtree and may move
+//! or kill frame processes when the unit changes.
+//!
 //! A cgroup is named after the launch of a frame (`RunningFrame::launch_id`), not the frame id:
 //! a frame retried on this host gets a cgroup of its own, so a kill still in progress for an
 //! earlier run never reaches the retry.
@@ -73,9 +77,10 @@ static FRAME_CGROUPS: OnceLock<Option<FrameCgroups>> = OnceLock::new();
 
 /// Sets up frame cgroups for this rqd instance when `enabled` by creating `<service>/frames`.
 ///
-/// When the host can't contain frames (no cgroup v2, or a service cgroup that isn't delegated)
-/// a warning is logged and frames are tracked by session, as when disabled. Must be called once
-/// at startup, before any frame is launched or recovered.
+/// When the host can't contain frames (no cgroup v2, or `<service>/frames` can't be created) a
+/// warning is logged and frames are tracked by session, as when disabled. Delegation of the
+/// service cgroup is not verified (see the module docs). Must be called once at startup, before
+/// any frame is launched or recovered.
 pub fn init(enabled: bool) {
     let frame_cgroups = if enabled { setup_from_host() } else { None };
     if FRAME_CGROUPS.set(frame_cgroups).is_err() {
@@ -140,12 +145,8 @@ impl FrameCgroups {
             return Err(miette!("cgroup v2 is not mounted at {}", mount.display()));
         }
         let frames = service_cgroup(mount, own_cgroup)?.join(FRAMES_CGROUP);
-        create_cgroup_dir(&frames).map_err(|err| {
-            miette!(
-                "Failed to create {}: {err}. Is the service cgroup delegated (Delegate=yes)?",
-                frames.display()
-            )
-        })?;
+        create_cgroup_dir(&frames)
+            .map_err(|err| miette!("Failed to create {}: {err}", frames.display()))?;
         Ok(Self { path: frames })
     }
 

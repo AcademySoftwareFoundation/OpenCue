@@ -229,8 +229,10 @@ runner:
   # processes that leave its session or double fork, and whatever a frame leaves
   # behind is killed when its wrapper exits. Linux only; needs cgroup v2 and the
   # service cgroup delegated to RQD (Delegate=yes, as in the shipped
-  # openrqd.service). When unavailable, RQD logs a warning at startup and tracks
-  # frames by session. Read at startup.
+  # openrqd.service). Delegate=yes is required and RQD does not verify it:
+  # without it, systemd may move or kill frame processes on unit changes. When
+  # cgroup v2 is unavailable or the frames cgroup can't be created, RQD logs a
+  # warning at startup and tracks frames by session. Read at startup.
   #
   # Restarting RQD kills contained frames that have no snapshot, as it can't
   # account for their cores: all frames launched with frame_recovery_enabled off,

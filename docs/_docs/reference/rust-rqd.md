@@ -320,7 +320,9 @@ KillMode=process
 Delegate=yes
 ```
 
-At startup RQD creates `<unit cgroup>/frames`. It enables no controllers and sets no limits, so frame cgroups are used for containment only. Each frame launch then joins a cgroup of its own, `frames/<launch_id>`, before its command starts. The launch id is new on every launch, so a frame killed and retried on the same host gets a fresh cgroup, and the kill of the earlier run can't reach the retry. When the host can't contain frames (no cgroup v2, or no delegation), RQD logs a warning once at startup and tracks frames by session.
+At startup RQD creates `<unit cgroup>/frames`. It enables no controllers and sets no limits, so frame cgroups are used for containment only. Each frame launch then joins a cgroup of its own, `frames/<launch_id>`, before its command starts. The launch id is new on every launch, so a frame killed and retried on the same host gets a fresh cgroup, and the kill of the earlier run can't reach the retry. When the host can't contain frames (no cgroup v2, or the `frames` cgroup can't be created), RQD logs a warning once at startup and tracks frames by session.
+
+`Delegate=yes` is required and RQD does not verify it: running as root, RQD can create its `frames` cgroup with or without delegation. Without it, systemd still owns the unit's subtree and may move or kill frame processes on unit changes. If you deploy your own unit file, carry the setting over.
 
 Behavior notes:
 
