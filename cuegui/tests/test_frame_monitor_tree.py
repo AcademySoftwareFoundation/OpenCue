@@ -324,6 +324,32 @@ class FrameMonitorTreeTests(unittest.TestCase):
             self.__pollChanged()
         otherGetUpdatedFramesMock.assert_called_once()
 
+    @mock.patch('cuegui.Constants.FINISHED_JOBS_READONLY_LAYER', new=True)
+    @mock.patch('cuegui.Constants.FINISHED_JOBS_READONLY_FRAME', new=False)
+    @mock.patch('opencue.api.getJob')
+    @mock.patch.object(opencue.wrappers.job.Job, 'getFrames')
+    def test_tickUpdateChangedFetchesCountsOfJobFinishedWhileAnotherIsOpened(
+            self, getFramesMock, getJobMock):
+        getFramesMock.return_value = []
+        getJobMock.return_value = self.__finishedJob(succeeded_frames=9, eaten_frames=1)
+        self.frameMonitorTree.tick()
+        # The counts loaded with a finished job are current.
+        otherJob = opencue.wrappers.job.Job(opencue_proto.job_pb2.Job(
+            id='bar', state=opencue_proto.job_pb2.FINISHED))
+
+        def openOtherJobAndFinish(_):
+            # Another job is opened while this job's update is in flight.
+            self.frameMonitorTree._FrameMonitorTree__setJob(otherJob)  # pylint: disable=protected-access
+            return opencue_proto.job_pb2.JobGetUpdatedFramesResponse(
+                state=opencue_proto.job_pb2.FINISHED, server_time=1000)
+
+        with mock.patch.object(self.job, 'getUpdatedFrames', side_effect=openOtherJobAndFinish):
+            self.__pollChanged()
+
+        # This job's counts predate its finish, whatever the state of the job opened.
+        getJobMock.assert_called_once_with('foo')
+        self.assertEqual(1, self.job.data.job_stats.eaten_frames)
+
     def test_getCores(self):
         frame = opencue.wrappers.frame.Frame(
             opencue_proto.job_pb2.Frame(last_resource='foo/125.82723/0'))

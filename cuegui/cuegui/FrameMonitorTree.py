@@ -600,12 +600,15 @@ class FrameMonitorTree(cuegui.AbstractTreeWidget.AbstractTreeWidget):
         logger.info(" + Nth update = %s", self.__class__)
         updatedFrames = []
         try:
+            # The polled job's own state, taken before the call: another job opened while
+            # it is in flight replaces the tree's.
             job = self.__job
+            jobState = self.__jobState
+            frameCountsCurrent = self.__frameCountsCurrent
             updated_data = job.getUpdatedFrames(self.__lastUpdateTime)
             state = updated_data.state
-            frameCountsCurrent = self.__frameCountsCurrent
             if state == opencue.api.job_pb2.FINISHED and \
-               (self.__jobState != opencue.api.job_pb2.FINISHED or not frameCountsCurrent):
+               (jobState != opencue.api.job_pb2.FINISHED or not frameCountsCurrent):
                 fetchedState = self.__updateFrameCounts(job)
                 frameCountsCurrent = fetchedState is not None
                 if frameCountsCurrent:
