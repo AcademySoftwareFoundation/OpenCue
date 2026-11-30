@@ -28,7 +28,6 @@ import com.imageworks.spcue.service.EmailSupport;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -46,25 +45,29 @@ public class DispatchJobFailingEmailTests {
 
         CountDownLatch started = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        pool.execute(new KeyRunnable("busy") {
-            @Override
-            public void run() {
-                started.countDown();
-                try {
-                    release.await();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
+        try {
+            pool.execute(new KeyRunnable("busy") {
+                @Override
+                public void run() {
+                    started.countDown();
+                    try {
+                        release.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
                 }
-            }
-        });
-        assertTrue("task did not start", started.await(2, TimeUnit.SECONDS));
+            });
+            assertTrue("task did not start", started.await(2, TimeUnit.SECONDS));
 
-        // The job's run is claimed and its email queued, then a retried run is claimed too.
-        pool.execute(new DispatchJobFailingEmail(job, emailSupport));
-        pool.execute(new DispatchJobFailingEmail(job, emailSupport));
-        release.countDown();
+            // The job's run is claimed and its email queued, then a retried run is claimed too.
+            pool.execute(new DispatchJobFailingEmail(job, emailSupport));
+            pool.execute(new DispatchJobFailingEmail(job, emailSupport));
+            release.countDown();
 
-        verify(emailSupport, timeout(5000).times(2)).sendFailingEmail(job);
-        pool.shutdown();
+            verify(emailSupport, timeout(5000).times(2)).sendFailingEmail(job);
+        } finally {
+            release.countDown();
+            pool.shutdown();
+        }
     }
 }
