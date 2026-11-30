@@ -262,12 +262,10 @@ runner:
   # When enabled, every frame runs under a small wrapper script that records its exit status
   # to an exit file. A restarted RQD re-attaches to frames that are still running and reports
   # the real exit status of frames that finished while it was down. When disabled, frames run
-  # their command directly (pre-recovery behaviour) and any frame recovered after a restart is
-  # reported to Cuebot as terminated (exit 1 / SIGTERM) so it gets rescheduled.
+  # their command directly (pre-recovery behaviour).
   #
-  # Frame snapshots are written either way, so a restarted RQD always re-attaches to (and
-  # eventually reports on) the frames it left behind. This flag only controls whether the
-  # frame's real exit status survives the restart.
+  # Frame snapshots are only written with recovery on: frames launched with it off are not
+  # re-attached after a restart.
   #
   # This is the kill switch for the feature: it is reloaded live (see
   # log_exit_status_rules_reload_interval below) and read when a frame is launched, so turning

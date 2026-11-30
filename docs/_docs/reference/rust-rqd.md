@@ -291,7 +291,7 @@ runner:
   frame_recovery_enabled: false
 ```
 
-With it off, frames run their command directly — no wrapper, no exit file — exactly as RQD behaved before recovery existed. Snapshots are still written and still re-attached, so a frame is never silently lost; it is simply reported as terminated (exit `1` / `SIGTERM`) instead of with its real exit status.
+With it off, frames run their command directly — no wrapper, no exit file — exactly as RQD behaved before recovery existed. No snapshot is written either, so frames launched with recovery off are not re-attached after a restart: a restarted RQD doesn't know about them.
 
 Behavior notes:
 
@@ -326,7 +326,7 @@ Behavior notes:
 
 - **Kill requests**: every process in the frame's cgroup gets `SIGTERM`, so the wrapper's traps still run, and whatever is left after `frame_cgroup_kill_grace_period` is `SIGKILL`ed. `kill_monitor_timeout`/`force_kill_after_timeout` only apply to frames without a cgroup.
 - **Frame completion**: when a frame's wrapper exits, anything left in its cgroup is killed and the cgroup removed. For a killed frame, leftovers first get the rest of `frame_cgroup_kill_grace_period` to exit. The frame log records `Reaped N leftover processes`.
-- **Restarts**: recovered frames that are still running are re-attached to their cgroups, found from the frame process's `/proc/<pid>/cgroup`. At startup any frame cgroup not claimed by a recovered frame is killed and removed in the background, without delaying the gRPC server. When the snapshot directory or a snapshot can't be read (an unreadable snapshot is kept for the next startup), or a recovered frame's cgroup can't be determined (that frame is then tracked by session), the sweep is skipped so live frames aren't mistaken for orphans.
+- **Restarts**: recovered frames that are still running are re-attached to their cgroups, found from the frame process's `/proc/<pid>/cgroup`. At startup any frame cgroup not claimed by a recovered frame is killed and removed in the background, without delaying the gRPC server, including frames launched while `frame_recovery_enabled` was off, which leave no snapshot to recover from. When the snapshot directory or a snapshot can't be read (an unreadable snapshot is kept for the next startup), or a recovered frame's cgroup can't be determined (that frame is then tracked by session), the sweep is skipped so live frames aren't mistaken for orphans.
 - **Mixed hosts**: frames launched without a cgroup (feature off, or recovered from before it was enabled) keep being tracked by session.
 - **Turning it off**: restarting RQD with `frame_cgroups` off while contained frames are running recovers them tracked by session, as before the feature. Their processes that left the wrapper's session or process group are no longer accounted for or killed with the frame, and their cgroups are left in place rather than reaped. Drain the host, or restart when no frames are running, before turning it off.
 - **Containerized frames**: frames run in Docker (`run_on_docker`) are not contained in a cgroup and keep being tracked as today.
