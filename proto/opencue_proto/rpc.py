@@ -32,6 +32,7 @@ from urllib.parse import quote, unquote
 import zlib
 
 from google.protobuf import symbol_database
+from google.protobuf.message import DecodeError
 import h2.config
 import h2.connection
 import h2.errors
@@ -505,6 +506,8 @@ class _Http2ClientConnection(object):
                 end = (offset + chunk_size) >= total
                 self._conn.send_data(stream_id, chunk, end_stream=end)
                 try:
+                    if deadline is not None:
+                        self._sock.settimeout(self._remaining_timeout(deadline))
                     self._flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     self.closed = True
@@ -516,6 +519,8 @@ class _Http2ClientConnection(object):
             if total == 0 and not stream_ended:
                 self._conn.end_stream(stream_id)
                 try:
+                    if deadline is not None:
+                        self._sock.settimeout(self._remaining_timeout(deadline))
                     self._flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     self.closed = True
@@ -682,7 +687,12 @@ class _UnaryUnaryMultiCallable(object):
             self._method, payload, timeout=timeout, metadata=metadata
         )
         if self._response_deserializer:
-            return self._response_deserializer(raw_response)
+            try:
+                return self._response_deserializer(raw_response)
+            except DecodeError as exc:
+                raise RpcError(
+                    StatusCode.INTERNAL, "Failed to decode response: %s" % exc
+                )
         return raw_response
 
 
@@ -1066,12 +1076,6 @@ class _ServerConnectionHandler(object):
             with self._write_lock:
                 if self._closed or stream_id in self._reset_streams:
                     return
-
-            if self._server.is_stopped:
-                self._send_trailers_only(
-                    stream_id, StatusCode.UNAVAILABLE, "Server is stopping"
-                )
-                return
 
             if deadline is not None and time.monotonic() >= deadline:
                 self._send_trailers_only(
