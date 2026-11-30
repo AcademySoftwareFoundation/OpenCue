@@ -63,6 +63,7 @@ import com.imageworks.spcue.util.JobLogUtil;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -334,6 +335,26 @@ public class JobDaoTests extends AbstractTransactionalJUnit4SpringContextTests {
     @Test
     @Transactional
     @Rollback(true)
+    public void testClaimFailingEmailMatchesServicesById() {
+        ServiceEntity emailing = insertService("emailing", true);
+        JobDetail job = launchSucceededJob();
+        setFrameState(getFrames(job, "pass_1")[0], "DEAD");
+
+        // A service listed by id resolves, as at launch, so shell, which has the email off,
+        // does not decide.
+        setLayerServices(job, "pass_1", emailing.getId() + ",shell");
+        assertTrue(jobDao.claimFailingEmail(job));
+
+        // So does a show's override listed by id.
+        jdbcTemplate.update("UPDATE job SET ts_failing_email=NULL WHERE pk_job=?", job.getJobId());
+        ServiceOverrideEntity override = insertServiceOverride(job, "shell", true);
+        setLayerServices(job, "pass_1", override.getId());
+        assertTrue(jobDao.claimFailingEmail(job));
+    }
+
+    @Test
+    @Transactional
+    @Rollback(true)
     public void testClaimFailingEmailOnlyForPendingJobs() {
         setShellEmailOnFailing(true);
         JobDetail job = launchSucceededJob();
@@ -463,6 +484,22 @@ public class JobDaoTests extends AbstractTransactionalJUnit4SpringContextTests {
         jobDao.updateState(job, JobState.FINISHED);
         assertEquals(JobState.FINISHED.toString(), jdbcTemplate.queryForObject(
                 "SELECT str_state FROM job WHERE pk_job=?", String.class, job.getJobId()));
+    }
+
+    @Test
+    @Transactional
+    @Rollback(true)
+    public void testUpdateJobStateToItsStateWritesNothing() {
+        JobDetail job = insertJob();
+        String sql = "SELECT ctid::text FROM job WHERE pk_job=?";
+        String before = jdbcTemplate.queryForObject(sql, String.class, job.getJobId());
+
+        // Any write to the row moves it to a new tuple.
+        jobDao.updateState(job, JobState.PENDING);
+        assertEquals(before, jdbcTemplate.queryForObject(sql, String.class, job.getJobId()));
+
+        jobDao.updateState(job, JobState.FINISHED);
+        assertNotEquals(before, jdbcTemplate.queryForObject(sql, String.class, job.getJobId()));
     }
 
     @Test
