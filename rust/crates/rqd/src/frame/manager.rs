@@ -32,7 +32,7 @@ use uuid::Uuid;
 #[cfg(feature = "containerized_frames")]
 use super::docker_running_frame;
 
-use super::running_frame::{RunningFrame, SnapshotError};
+use super::running_frame::{RunningFrame, SnapshotError, PARTIAL_SNAPSHOT_SUFFIX};
 use crate::{
     config::{RunnerConfig, CONFIG},
     servant::rqd_servant::MachineImpl,
@@ -197,8 +197,9 @@ impl FrameManager {
     /// - Keeps one snapshot per frame id, preferring one whose process is alive (see
     ///   [`prefer_live_snapshots`]); stale duplicates are removed
     /// - Spawns recovered frames to continue execution
-    /// - Cleans up invalid or corrupted snapshot files. A snapshot file that can't be read is
-    ///   kept and the recovery flagged [`Recovery::incomplete`], as its frame may still be running
+    /// - Cleans up invalid or corrupted snapshot files, and keeps the ones that can't be read.
+    ///   Either way the recovery is flagged [`Recovery::incomplete`], as the snapshot's frame may
+    ///   still be running
     ///
     /// # Returns
     ///
@@ -674,9 +675,9 @@ pub struct Recovery {
     pub claimed_launches: Vec<Uuid>,
     /// Frames that were recovered but couldn't get their resources back.
     pub errors: Vec<String>,
-    /// Set when a recovered frame's cgroup couldn't be determined or a snapshot couldn't be
-    /// read, so `claimed_launches` may miss a live frame's cgroup. The orphan frame cgroup sweep
-    /// must not run.
+    /// Set when a recovered frame's cgroup couldn't be determined or a snapshot failed to load
+    /// (unreadable or invalid), so `claimed_launches` may miss a live frame's cgroup. The orphan
+    /// frame cgroup sweep must not run.
     pub incomplete: bool,
 }
 
@@ -691,27 +692,47 @@ impl Recovery {
     }
 
     /// Records a snapshot that failed to load and returns whether its file should be removed.
-    /// An unreadable snapshot is kept: its frame may still be running, unclaimed.
+    ///
+    /// Either way the snapshot's frame may still be running, unclaimed, so the recovery is
+    /// incomplete. An unreadable snapshot is kept, as it may load on a later startup. An invalid
+    /// one never will and is removed.
     fn reject(&mut self, err: &SnapshotError) -> bool {
+        self.incomplete = true;
         match err {
-            SnapshotError::Read(_) => {
-                self.incomplete = true;
-                false
-            }
+            SnapshotError::Read(_) => false,
             SnapshotError::Invalid(_) => true,
         }
     }
 }
 
 /// Paths of the `.bin` snapshot files in `dir`. Fails unless the whole directory could be listed.
+///
+/// Snapshots whose write was interrupted (see [`PARTIAL_SNAPSHOT_SUFFIX`]) are not listed, and
+/// are removed: the snapshot they were replacing, if any, is still in place.
 fn list_snapshots(dir: &Path) -> std::io::Result<Vec<String>> {
+    let partial_extension = format!(".bin{PARTIAL_SNAPSHOT_SUFFIX}");
     let mut snapshots = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if entry.file_type()?.is_file() && path.extension().is_some_and(|ext| ext == "bin") {
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        if path.extension().is_some_and(|ext| ext == "bin") {
             if let Some(path) = path.to_str() {
                 snapshots.push(path.to_string());
+            }
+        } else if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(&partial_extension))
+        {
+            match fs::remove_file(&path) {
+                Ok(()) => info!("Removed partially written snapshot {}", path.display()),
+                Err(err) => warn!(
+                    "Partially written snapshot {} failed to be cleared. {}",
+                    path.display(),
+                    err
+                ),
             }
         }
     }
@@ -907,14 +928,24 @@ mod tests {
 
     #[test]
     fn recovery_keeps_unreadable_snapshots_and_removes_invalid_ones() {
-        let mut recovery = Recovery::default();
-
-        assert!(recovery.reject(&SnapshotError::Invalid(miette!("garbage"))));
-        assert!(!recovery.incomplete);
-
         let unreadable = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        assert!(!recovery.reject(&SnapshotError::Read(unreadable)));
-        assert!(recovery.incomplete);
+
+        assert!(Recovery::default().reject(&SnapshotError::Invalid(miette!("garbage"))));
+        assert!(!Recovery::default().reject(&SnapshotError::Read(unreadable)));
+    }
+
+    #[test]
+    fn a_snapshot_that_fails_to_load_withholds_the_orphan_sweep() {
+        // Its frame may be running in a cgroup nothing claims
+        let mut invalid = Recovery::default();
+        invalid.reject(&SnapshotError::Invalid(miette!("garbage")));
+        assert!(invalid.incomplete);
+
+        let mut unreadable = Recovery::default();
+        unreadable.reject(&SnapshotError::Read(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        )));
+        assert!(unreadable.incomplete);
     }
 
     #[test]
@@ -1080,6 +1111,25 @@ mod tests {
             list_snapshots(dir.path()).unwrap(),
             vec![dir.path().join("job_frame_10.bin").to_str().unwrap()]
         );
+    }
+
+    #[test]
+    fn listing_removes_partially_written_snapshots() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let snapshot = dir.path().join("job_frame_10.bin");
+        let partial = dir.path().join("job_frame_11.bin.tmp");
+        let unrelated = dir.path().join("notes.tmp");
+        for path in [&snapshot, &partial, &unrelated] {
+            std::fs::write(path, "").unwrap();
+        }
+
+        assert_eq!(
+            list_snapshots(dir.path()).unwrap(),
+            vec![snapshot.to_str().unwrap()]
+        );
+        assert!(snapshot.exists());
+        assert!(!partial.exists());
+        assert!(unrelated.exists());
     }
 
     #[test]

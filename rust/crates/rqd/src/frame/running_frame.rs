@@ -157,6 +157,10 @@ fn become_user(uid: u32, gid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Appended to a snapshot's path while it is being written. A file left with this suffix is a
+/// snapshot whose write was interrupted.
+pub(super) const PARTIAL_SNAPSHOT_SUFFIX: &str = ".tmp";
+
 /// Why [`RunningFrame::from_snapshot`] couldn't load a snapshot.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
@@ -1672,15 +1676,23 @@ impl RunningFrame {
     /// Save a snapshot of the frame into disk to enable recovering its status in case
     /// rqd restarts.
     ///
+    /// The snapshot is written to a temp file next to it (see [`PARTIAL_SNAPSHOT_SUFFIX`]) and
+    /// renamed into place, so a snapshot file is never partially written.
     pub(super) async fn create_snapshot(&self) -> Result<()> {
         let snapshot_path = self.snapshot_path()?;
         let serialized_data = bincode::serialize(self)
             .into_diagnostic()
             .map_err(|e| miette!("Failed to serialize frame snapshot: {}", e))?;
-        tokio::fs::write(snapshot_path, serialized_data)
-            .await
-            .into_diagnostic()
-            .map_err(|e| miette!("Failed to write frame snapshot: {}", e))?;
+        let partial_path = format!("{snapshot_path}{PARTIAL_SNAPSHOT_SUFFIX}");
+        let written = async {
+            tokio::fs::write(&partial_path, serialized_data).await?;
+            tokio::fs::rename(&partial_path, &snapshot_path).await
+        }
+        .await;
+        if let Err(err) = written {
+            let _ = tokio::fs::remove_file(&partial_path).await;
+            return Err(miette!("Failed to write frame snapshot: {}", err));
+        }
         Ok(())
     }
 
@@ -2329,6 +2341,47 @@ mod tests {
         let garbage = file.path().to_string_lossy().to_string();
         let result = RunningFrame::from_snapshot(&garbage, RunnerConfig::default()).await;
         assert!(matches!(result, Err(SnapshotError::Invalid(_))));
+    }
+
+    fn file_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn snapshot_writes_leave_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshots_path = dir.path().to_string_lossy().to_string();
+        let frame = create_running_frame_cfg("true", 1, 1, HashMap::new(), "", |cfg| {
+            cfg.snapshots_path = snapshots_path
+        });
+        frame.start(12345);
+        let snapshot_path = frame.snapshot_path().unwrap();
+        let snapshot_name = std::path::Path::new(&snapshot_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        frame.create_snapshot().await.expect("write snapshot");
+        assert_eq!(file_names(dir.path()), vec![snapshot_name.clone()]);
+        let complete = std::fs::read(&snapshot_path).unwrap();
+        RunningFrame::from_snapshot(&snapshot_path, frame.config.clone())
+            .await
+            .expect("load snapshot");
+
+        // A failed write leaves the snapshot under the final name as it was. A non-empty
+        // directory in the way makes the rename fail.
+        std::fs::remove_file(&snapshot_path).unwrap();
+        std::fs::create_dir(&snapshot_path).unwrap();
+        std::fs::write(std::path::Path::new(&snapshot_path).join("in_the_way"), "").unwrap();
+        frame.create_snapshot().await.expect_err("rename must fail");
+        assert_eq!(file_names(dir.path()), vec![snapshot_name]);
+        assert!(!complete.is_empty());
     }
 
     #[tokio::test]

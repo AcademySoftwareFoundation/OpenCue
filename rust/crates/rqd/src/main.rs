@@ -117,15 +117,18 @@ async fn async_main() -> miette::Result<()> {
     }
 
     // Any frame cgroup not claimed by a recovered frame holds processes of a frame rqd lost
-    // track of. The orphans are listed before the servant starts, so no new launch can be among
-    // them, and reaped in the background so they don't hold back the servant.
+    // track of and can't account the cores of, so it is reaped. That includes frames launched
+    // with frame recovery off, which have no snapshot. The sweep is withheld whenever a snapshot
+    // exists but can't be trusted to tell which cgroups are claimed. The orphans are listed
+    // before the servant starts, so no new launch can be among them, and reaped in the
+    // background so they don't hold back the servant.
     #[cfg(target_os = "linux")]
     if let Some(frame_cgroups) = cgroup::frame_cgroups() {
         match &recovery {
             // A live frame's cgroup may be missing from the claimed launches
             Ok(recovery) if recovery.incomplete => warn!(
-                "Skipping the orphan frame cgroup sweep, a snapshot couldn't be read or the cgroup \
-                 of a recovered frame couldn't be determined"
+                "Skipping the orphan frame cgroup sweep, a snapshot couldn't be read or was invalid, \
+                 or the cgroup of a recovered frame couldn't be determined"
             ),
             Ok(recovery) => match frame_cgroups.orphans(&recovery.claimed_launches) {
                 Ok(orphans) => {

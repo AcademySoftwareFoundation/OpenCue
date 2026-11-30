@@ -231,6 +231,10 @@ runner:
   # service cgroup delegated to RQD (Delegate=yes, as in the shipped
   # openrqd.service). When unavailable, RQD logs a warning at startup and tracks
   # frames by session. Read at startup.
+  #
+  # Restarting RQD kills contained frames that have no snapshot, as it can't
+  # account for their cores: all frames launched with frame_recovery_enabled off,
+  # and all running frames when snapshots_path changed across the restart.
   # Default: false
   # frame_cgroups: false
 
