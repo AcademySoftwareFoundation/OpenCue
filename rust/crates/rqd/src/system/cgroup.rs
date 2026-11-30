@@ -982,31 +982,65 @@ mod tests {
         assert_eq!(read(&dir.path().join("cgroup.procs")), "0");
     }
 
+    /// Set where the real-kernel tests must run, such as the CI step that runs them in a
+    /// delegated scope: they then fail instead of skipping.
+    #[cfg(target_os = "linux")]
+    const REQUIRE_REAL_CGROUP: &str = "RQD_REQUIRE_REAL_CGROUP";
+
     /// Frame cgroups under the cgroup this test runs in. `None` unless the host runs cgroup v2
-    /// and that cgroup is writable (delegated), in which case the real-kernel tests skip.
+    /// and that cgroup is writable (delegated), in which case the real-kernel tests skip, or
+    /// fail when [`REQUIRE_REAL_CGROUP`] is set.
     #[cfg(target_os = "linux")]
     fn real_frame_cgroups() -> Option<FrameCgroups> {
+        match try_real_frame_cgroups() {
+            Ok(frame_cgroups) => Some(frame_cgroups),
+            Err(reason) => {
+                assert!(
+                    std::env::var_os(REQUIRE_REAL_CGROUP).is_none(),
+                    "{REQUIRE_REAL_CGROUP} is set but the test can't use real cgroups: {reason}"
+                );
+                eprintln!("Skipping, needs cgroup v2 and a writable (delegated) cgroup: {reason}");
+                None
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_real_frame_cgroups() -> std::result::Result<FrameCgroups, String> {
         let mount = Path::new(CGROUP_MOUNT);
         if !mount.join("cgroup.controllers").exists() {
-            return None;
+            return Err(format!("cgroup v2 is not mounted at {}", mount.display()));
         }
-        let own = fs::read_to_string(SELF_CGROUP).ok()?;
+        let own = fs::read_to_string(SELF_CGROUP)
+            .map_err(|err| format!("failed to read {SELF_CGROUP}: {err}"))?;
         let relative = own
             .lines()
-            .find_map(|line| line.strip_prefix("0::"))?
+            .find_map(|line| line.strip_prefix("0::"))
+            .ok_or_else(|| format!("no cgroup v2 entry in {SELF_CGROUP}"))?
             .trim();
         if relative == "/" {
-            return None;
+            return Err("the test runs in the root cgroup".to_string());
         }
         let own_cgroup = mount.join(relative.trim_start_matches('/'));
-        nix::unistd::access(
-            &own_cgroup.join("cgroup.procs"),
-            nix::unistd::AccessFlags::W_OK,
-        )
-        .ok()?;
         let path = own_cgroup.join(format!("rqd-test-{}", Uuid::new_v4()));
-        fs::create_dir(&path).ok()?;
-        Some(FrameCgroups { path })
+        fs::create_dir(&path)
+            .map_err(|err| format!("failed to create {}: {err}", path.display()))?;
+        Ok(FrameCgroups { path })
+    }
+
+    /// A long-lived process started in `cgroup`, joined from `pre_exec` as frames are.
+    #[cfg(target_os = "linux")]
+    fn spawn_in(cgroup: &FrameCgroup, script: &str) -> Child {
+        use std::os::unix::process::CommandExt;
+
+        let procs = cgroup.open_procs().unwrap();
+        let procs_fd = procs.as_raw_fd();
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(script);
+        unsafe {
+            command.pre_exec(move || join(procs_fd));
+        }
+        command.spawn().expect("spawn in cgroup")
     }
 
     #[cfg(target_os = "linux")]
@@ -1039,7 +1073,6 @@ mod tests {
         use std::os::unix::process::CommandExt;
 
         let Some(frame_cgroups) = real_frame_cgroups() else {
-            eprintln!("Skipping: needs cgroup v2 and a writable (delegated) cgroup");
             return;
         };
         let launch_id = Uuid::new_v4();
@@ -1140,7 +1173,6 @@ mod tests {
     #[tokio::test]
     async fn reaps_orphans_on_a_real_kernel() {
         let Some(frame_cgroups) = real_frame_cgroups() else {
-            eprintln!("Skipping: needs cgroup v2 and a writable (delegated) cgroup");
             return;
         };
         let recovered = Uuid::new_v4();
@@ -1163,6 +1195,91 @@ mod tests {
             .unwrap()
             .remove()
             .unwrap();
+        fs::remove_dir(&frame_cgroups.path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn child_joins_from_pre_exec_on_a_real_kernel() {
+        use std::os::unix::process::CommandExt;
+
+        let Some(frame_cgroups) = real_frame_cgroups() else {
+            return;
+        };
+        let launch_id = Uuid::new_v4();
+        let cgroup = frame_cgroups.create(&launch_id).unwrap();
+
+        // spawn returns once the child has exec'ed, so it has joined by then
+        let mut child = spawn_in(&cgroup, "exec sleep 60");
+        assert_eq!(cgroup.pids().unwrap(), vec![child.id()]);
+        assert_eq!(
+            frame_cgroups.launch_of(child.id()).unwrap(),
+            Some(launch_id)
+        );
+
+        // A failed join fails the spawn instead of running the child outside the cgroup
+        let mut outside = Command::new("true");
+        unsafe {
+            outside.pre_exec(|| join(-1));
+        }
+        assert!(outside.spawn().is_err());
+        assert_eq!(cgroup.pids().unwrap(), vec![child.id()]);
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        cgroup.remove().unwrap();
+        fs::remove_dir(&frame_cgroups.path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn kill_empties_a_forking_cgroup_on_a_real_kernel() {
+        let Some(frame_cgroups) = real_frame_cgroups() else {
+            return;
+        };
+        let cgroup = frame_cgroups.create(&Uuid::new_v4()).unwrap();
+        // The kernel's own kill is under test, not the signal fallback
+        assert!(cgroup.path.join("cgroup.kill").exists());
+
+        // Keeps forking children that outlive it, each in a session of its own
+        let mut forker = spawn_in(&cgroup, "while :; do setsid sleep 60 & sleep 0.01; done");
+        assert!(wait_for_members(&cgroup, 10).await.len() >= 10);
+
+        // Still populated, so the wait runs into its deadline
+        let start = Instant::now();
+        cgroup.wait_empty(start + Duration::from_millis(200)).await;
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        assert!(cgroup.is_populated().unwrap());
+
+        cgroup.kill().expect("kill");
+        let start = Instant::now();
+        cgroup.wait_empty(start + Duration::from_secs(30)).await;
+
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(!cgroup.is_populated().unwrap());
+        assert!(cgroup.pids().unwrap().is_empty());
+        assert_eq!(forker.wait().unwrap().signal(), Some(libc::SIGKILL));
+
+        cgroup.remove().unwrap();
+        fs::remove_dir(&frame_cgroups.path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reaps_an_empty_cgroup_on_a_real_kernel() {
+        let Some(frame_cgroups) = real_frame_cgroups() else {
+            return;
+        };
+        let launch_id = Uuid::new_v4();
+        let cgroup = frame_cgroups.create(&launch_id).unwrap();
+        assert!(!cgroup.is_populated().unwrap());
+
+        let start = Instant::now();
+        assert_eq!(cgroup.reap().await.expect("reap"), Some(0));
+
+        // Nothing to kill or wait for
+        assert!(start.elapsed() < REAP_TIMEOUT);
+        assert!(frame_cgroups.open(&launch_id).unwrap().is_none());
         fs::remove_dir(&frame_cgroups.path).unwrap();
     }
 }
