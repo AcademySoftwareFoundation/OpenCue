@@ -14,6 +14,8 @@
 
 package com.imageworks.spcue.dispatcher.commands;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 import com.imageworks.spcue.JobInterface;
 import com.imageworks.spcue.service.EmailSupport;
 
@@ -21,11 +23,18 @@ import com.imageworks.spcue.service.EmailSupport;
  * Sends the failing job email off the frame complete path.
  */
 public class DispatchJobFailingEmail extends KeyRunnable {
+    /*
+     * Each email is queued for its own claim of a job's run, and the claim is what keeps a run from
+     * being emailed twice. So no two emails share a key: an email still queued for one run would
+     * drop the email of the job's next run.
+     */
+    private static final AtomicLong claims = new AtomicLong();
+
     private JobInterface job;
     private EmailSupport emailSupport;
 
     public DispatchJobFailingEmail(JobInterface job, EmailSupport emailSupport) {
-        super("disp_job_failing_email_" + job.getJobId());
+        super("disp_job_failing_email_" + job.getJobId() + "_" + claims.incrementAndGet());
         this.job = job;
         this.emailSupport = emailSupport;
     }
