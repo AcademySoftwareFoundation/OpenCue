@@ -200,9 +200,7 @@ def _decompress_gzip_bounded(payload, max_length=None):
                     if pending and not decompressed:
                         break
             if not decompressor.eof:
-                max_chunk = (
-                    (max_length + 1 - len(buf)) if max_length is not None else 0
-                )
+                max_chunk = (max_length + 1 - len(buf)) if max_length is not None else 0
                 buf.extend(
                     decompressor.flush(max_chunk)
                     if max_length is not None
@@ -313,17 +311,62 @@ class _Http2ClientConnection(object):
         try:
             self._sock.setblocking(False)
             buf = self._sock.recv(1, socket.MSG_PEEK)
-            self._sock.setblocking(True)
             if buf == b"":
                 self.closed = True
-                return True
+            return True
+        except BlockingIOError:
             return False
-        except (BlockingIOError, socket.error):
+        except OSError:
+            self.closed = True
+            return True
+        finally:
             try:
                 self._sock.setblocking(True)
             except OSError:
                 pass
+
+    def process_pending_frames(self, deadline=None):
+        """Drains and processes pending non-blocking frames on an idle connection."""
+        if self.closed:
             return False
+        try:
+            self._sock.setblocking(False)
+            while True:
+                try:
+                    raw = self._sock.recv(65536)
+                except BlockingIOError:
+                    break
+                if not raw:
+                    self.closed = True
+                    return False
+                events = self._conn.receive_data(raw)
+                for event in events:
+                    if isinstance(event, h2.events.ConnectionTerminated):
+                        self.closed = True
+                        return False
+        except (OSError, h2.exceptions.H2Error):
+            self.closed = True
+            return False
+        finally:
+            try:
+                self._sock.setblocking(True)
+            except OSError:
+                pass
+
+        out = self._conn.data_to_send()
+        if out:
+            try:
+                self._sock.settimeout(self._remaining_timeout(deadline))
+                self._sock.sendall(out)
+            except socket.timeout:
+                self.closed = True
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise RpcError(StatusCode.DEADLINE_EXCEEDED, "Deadline exceeded")
+                return False
+            except OSError:
+                self.closed = True
+                return False
+        return True
 
     def _flush(self):
         out = self._conn.data_to_send()
@@ -419,7 +462,12 @@ class _Http2ClientConnection(object):
         request_ended = False
 
         def _process_events(events):
-            nonlocal stream_ended, stream_reset, received_any, cumulative_recv_len, initial_headers_ended
+            nonlocal \
+                stream_ended, \
+                stream_reset, \
+                received_any, \
+                cumulative_recv_len, \
+                initial_headers_ended
             for event in events:
                 if (
                     isinstance(event, h2.events.ResponseReceived)
@@ -718,15 +766,39 @@ class Http2Channel(object):
         self._closed = False
 
     def _acquire(self, deadline=None):
-        with self._lock:
-            if self._closed:
-                raise RpcError(StatusCode.UNAVAILABLE, "Channel is closed")
-            while self._pool:
+        while True:
+            with self._lock:
+                if self._closed:
+                    raise RpcError(StatusCode.UNAVAILABLE, "Channel is closed")
+                if not self._pool:
+                    break
                 conn = self._pool.pop()
-                if not conn.closed and not conn.is_readable_or_closed():
-                    self._active.add(conn)
-                    return conn, True
+                self._active.add(conn)
+
+            healthy = False
+            try:
+                if not conn.closed:
+                    if not conn.is_readable_or_closed():
+                        healthy = True
+                    elif not conn.closed:
+                        healthy = conn.process_pending_frames(deadline=deadline)
+            except Exception:
+                with self._lock:
+                    self._active.discard(conn)
                 conn.close()
+                raise
+
+            if healthy:
+                with self._lock:
+                    if not self._closed:
+                        return conn, True
+                    self._active.discard(conn)
+                conn.close()
+                raise RpcError(StatusCode.UNAVAILABLE, "Channel is closed")
+
+            with self._lock:
+                self._active.discard(conn)
+            conn.close()
         try:
             conn = _Http2ClientConnection(self._host, self._port, deadline=deadline)
         except socket.timeout:
@@ -1174,99 +1246,133 @@ class _ServerConnectionHandler(object):
                     break
 
                 pending_dispatches = []
+                flush_failed = False
                 with self._write_lock:
                     try:
                         events = self._conn.receive_data(raw)
                     except h2.exceptions.H2Error:
                         break
 
-                    for event in events:
-                        if isinstance(event, h2.events.RequestReceived):
-                            hdrs = _decode_headers(event.headers)
-                            timeout_val = _parse_grpc_timeout(hdrs.get("grpc-timeout"))
-                            deadline = (
-                                (time.monotonic() + timeout_val)
-                                if timeout_val is not None
-                                else None
-                            )
-                            method = hdrs.get(":method", "")
-                            content_type = hdrs.get("content-type", "")
-                            rejected = False
-                            if method == "POST" and not content_type.startswith(
-                                "application/grpc"
-                            ):
-                                rejected = True
-                                self._send_http_error_locked(event.stream_id, 415)
-                            self._streams[event.stream_id] = {
-                                "headers": hdrs,
-                                "chunks": [],
-                                "bytes_received": 0,
-                                "rejected": rejected,
-                                "deadline": deadline,
-                            }
-                        elif isinstance(event, h2.events.DataReceived):
-                            stream = self._streams.get(event.stream_id)
-                            if stream is not None and not stream.get("rejected"):
-                                if event.data:
-                                    max_len = self._server._max_recv_length
-                                    if max_len is not None and (
-                                        stream["bytes_received"] + len(event.data)
-                                    ) > (max_len + 5):
-                                        stream["rejected"] = True
-                                        stream["chunks"].clear()
+                    try:
+                        for event in events:
+                            if isinstance(event, h2.events.RequestReceived):
+                                hdrs = _decode_headers(event.headers)
+                                timeout_val = _parse_grpc_timeout(hdrs.get("grpc-timeout"))
+                                deadline = (
+                                    (time.monotonic() + timeout_val)
+                                    if timeout_val is not None
+                                    else None
+                                )
+                                method = hdrs.get(":method", "")
+                                content_type = hdrs.get("content-type", "")
+                                rejected = False
+                                if method == "POST" and not content_type.startswith(
+                                    "application/grpc"
+                                ):
+                                    rejected = True
+                                    self._send_http_error_locked(event.stream_id, 415)
+                                self._streams[event.stream_id] = {
+                                    "headers": hdrs,
+                                    "chunks": [],
+                                    "bytes_received": 0,
+                                    "rejected": rejected,
+                                    "deadline": deadline,
+                                }
+                            elif isinstance(event, h2.events.DataReceived):
+                                stream = self._streams.get(event.stream_id)
+                                if stream is not None and not stream.get("rejected"):
+                                    if event.data:
+                                        max_len = self._server._max_recv_length
+                                        if max_len is not None and (
+                                            stream["bytes_received"] + len(event.data)
+                                        ) > (max_len + 5):
+                                            stream["rejected"] = True
+                                            stream["chunks"].clear()
+                                            self._send_trailers_only_locked(
+                                                event.stream_id,
+                                                StatusCode.RESOURCE_EXHAUSTED,
+                                                "Received message larger than max (%d bytes)"
+                                                % max_len,
+                                            )
+                                        else:
+                                            stream["bytes_received"] += len(event.data)
+                                            stream["chunks"].append(event.data)
+                                if event.flow_controlled_length:
+                                    self._conn.acknowledge_received_data(
+                                        event.flow_controlled_length, event.stream_id
+                                    )
+                            elif isinstance(event, h2.events.WindowUpdated):
+                                self._window_cond.notify_all()
+                            elif isinstance(event, h2.events.StreamEnded):
+                                stream = self._streams.pop(event.stream_id, None)
+                                if stream is not None and not stream.get("rejected"):
+                                    if self._server.is_stopped:
                                         self._send_trailers_only_locked(
                                             event.stream_id,
-                                            StatusCode.RESOURCE_EXHAUSTED,
-                                            "Received message larger than max (%d bytes)"
-                                            % max_len,
+                                            StatusCode.UNAVAILABLE,
+                                            "Server is stopping",
                                         )
                                     else:
-                                        stream["bytes_received"] += len(event.data)
-                                        stream["chunks"].append(event.data)
-                            if event.flow_controlled_length:
-                                self._conn.acknowledge_received_data(
-                                    event.flow_controlled_length, event.stream_id
-                                )
-                        elif isinstance(event, h2.events.WindowUpdated):
-                            self._window_cond.notify_all()
-                        elif isinstance(event, h2.events.StreamEnded):
-                            stream = self._streams.pop(event.stream_id, None)
-                            if stream is not None and not stream.get("rejected"):
-                                if self._server.is_stopped:
-                                    self._send_trailers_only_locked(
-                                        event.stream_id,
-                                        StatusCode.UNAVAILABLE,
-                                        "Server is stopping",
-                                    )
-                                else:
-                                    self._active_stream_ids.add(event.stream_id)
-                                    pending_dispatches.append(
-                                        (
-                                            event.stream_id,
-                                            stream["headers"],
-                                            b"".join(stream["chunks"]),
-                                            stream["deadline"],
-                                        )
-                                    )
-                        elif isinstance(event, h2.events.StreamReset):
-                            self._streams.pop(event.stream_id, None)
-                            if event.stream_id in self._active_stream_ids:
-                                self._reset_streams.add(event.stream_id)
-                            self._window_cond.notify_all()
-                        elif isinstance(event, h2.events.ConnectionTerminated):
-                            self._closed = True
-                            self._window_cond.notify_all()
+                                        self._server.active_calls_increment()
+                                        if self._server.is_stopped:
+                                            self._server.active_calls_decrement()
+                                            self._send_trailers_only_locked(
+                                                event.stream_id,
+                                                StatusCode.UNAVAILABLE,
+                                                "Server is stopping",
+                                            )
+                                        else:
+                                            self._active_stream_ids.add(event.stream_id)
+                                            pending_dispatches.append(
+                                                (
+                                                    event.stream_id,
+                                                    stream["headers"],
+                                                    b"".join(stream["chunks"]),
+                                                    stream["deadline"],
+                                                )
+                                            )
+                            elif isinstance(event, h2.events.StreamReset):
+                                self._streams.pop(event.stream_id, None)
+                                if event.stream_id in self._active_stream_ids:
+                                    self._reset_streams.add(event.stream_id)
+                                self._window_cond.notify_all()
+                            elif isinstance(event, h2.events.ConnectionTerminated):
+                                self._closed = True
+                                self._window_cond.notify_all()
 
-                    try:
-                        self._flush_locked()
+                            self._flush_locked()
                     except OSError:
-                        break
+                        for sid, _, _, _ in pending_dispatches:
+                            self._active_stream_ids.discard(sid)
+                            self._reset_streams.discard(sid)
+                            self._server.active_calls_decrement()
+                        pending_dispatches.clear()
+                        flush_failed = True
+                    except Exception:
+                        for sid, _, _, _ in pending_dispatches:
+                            self._active_stream_ids.discard(sid)
+                            self._reset_streams.discard(sid)
+                            self._server.active_calls_decrement()
+                        pending_dispatches.clear()
+                        raise
 
-                for stream_id, hdrs, body, deadline in pending_dispatches:
-                    self._server.active_calls_increment()
-                    future = self._server.submit_task(
-                        self._dispatch_rpc, stream_id, hdrs, body, deadline
-                    )
+                if flush_failed:
+                    break
+
+                for idx, (stream_id, hdrs, body, deadline) in enumerate(
+                    pending_dispatches
+                ):
+                    try:
+                        future = self._server.submit_task(
+                            self._dispatch_rpc, stream_id, hdrs, body, deadline
+                        )
+                    except Exception:
+                        with self._write_lock:
+                            for sid, _, _, _ in pending_dispatches[idx:]:
+                                self._active_stream_ids.discard(sid)
+                                self._reset_streams.discard(sid)
+                                self._server.active_calls_decrement()
+                        raise
                     if future is None:
                         with self._write_lock:
                             self._active_stream_ids.discard(stream_id)

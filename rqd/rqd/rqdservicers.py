@@ -77,7 +77,7 @@ class RqdInterfaceServicer(object):
     def ShutdownRqdNow(self, request, context):
         """RPC call that kills all running frames and shuts down rqd"""
         log.info("Request received: shutdownRqdNow")
-        self.rqCore.shutdownRqdNow()
+        self.rqCore.shutdownRqdNow(wait=False)
         return opencue_proto.rqd_pb2.RqdStaticShutdownNowResponse()
 
     def ShutdownRqdIdle(self, request, context):

@@ -30,6 +30,7 @@ import logging
 import os
 import platform
 import subprocess
+import threading
 import time
 
 from opencue_proto import report_pb2
@@ -241,10 +242,16 @@ class GrpcServer(object):
         self.serve()
         self.stayAlive()
 
-    def shutdown(self):
+    def shutdown(self, wait=True):
         """Stops the gRPC server."""
         log.warning('Stopping grpc server.')
-        self.server.stop(10)
+        if wait:
+            self.server.stop(10)
+            return None
+        thread = threading.Thread(
+            target=self.server.stop, args=(10,), daemon=True)
+        thread.start()
+        return thread
 
     def stayAlive(self):
         """Runs forever until killed."""
@@ -268,11 +275,17 @@ class Network(object):
         self.grpcServer = GrpcServer(self.rqCore)
         self.grpcServer.serveForever()
 
-    def stopGrpc(self):
+    def stopGrpc(self, wait=True):
         """Stops the gRPC server."""
         if self.grpcServer:
-            self.grpcServer.shutdown()
+            stop_thread = (
+                self.grpcServer.shutdown()
+                if wait
+                else self.grpcServer.shutdown(wait=False)
+            )
             del self.grpcServer
+            return stop_thread
+        return None
 
     def closeChannel(self):
         """Closes the gRPC channel."""
