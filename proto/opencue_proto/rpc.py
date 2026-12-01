@@ -347,14 +347,14 @@ class _Http2ClientConnection(object):
                 if not raw:
                     self.closed = True
                     return False
-                bytes_drained += len(raw)
-                if bytes_drained > 256 * 1024:
-                    break
                 events = self._conn.receive_data(raw)
                 for event in events:
                     if isinstance(event, h2.events.ConnectionTerminated):
                         self.closed = True
                         return False
+                bytes_drained += len(raw)
+                if bytes_drained > 256 * 1024:
+                    break
         except (OSError, h2.exceptions.H2Error):
             self.closed = True
             return False

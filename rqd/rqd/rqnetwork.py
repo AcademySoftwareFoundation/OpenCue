@@ -319,7 +319,10 @@ class Network(object):
         if stop_event is not None:
             if wait:
                 stop_event.wait()
-            return None
+                return None
+            waiter = threading.Thread(target=stop_event.wait, daemon=True)
+            waiter.start()
+            return waiter
 
         if stop_thread is not None:
             if wait:
