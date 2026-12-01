@@ -272,17 +272,28 @@ class Network(object):
         self._stop_thread = None
         self._stop_event = None
         self._stop_initiator = None
+        self._stop_pending = False
+        self._start_thread_id = None
         self._stop_lock = threading.Lock()
 
     def start_grpc(self):
         """Starts the gRPC server."""
         with self._stop_lock:
+            if self._stop_pending:
+                return
+            self._start_thread_id = threading.get_ident()
             self._stop_thread = None
             self._stop_event = None
             self._stop_initiator = None
             self.grpcServer = GrpcServer(self.rqCore)
             grpc_server = self.grpcServer
-        grpc_server.serveForever()
+        try:
+            if not self._stop_pending:
+                grpc_server.serveForever()
+        finally:
+            with self._stop_lock:
+                if self._start_thread_id == threading.get_ident():
+                    self._start_thread_id = None
 
     def stopGrpc(self, wait=True):
         """Stops the gRPC server."""
@@ -291,19 +302,33 @@ class Network(object):
         stop_event = None
         is_sync_initiator = False
 
-        # pylint: disable=consider-using-with
-        acquired = self._stop_lock.acquire(blocking=False)
-        # pylint: enable=consider-using-with
-        if not acquired:
-            if not wait:
-                return None
+        # If called from signal handler on the thread holding start_grpc's lock,
+        # or if non-blocking acquisition fails, don't block. Defer or offload stop.
+        current_thread = threading.get_ident()
+        if self._start_thread_id == current_thread:
+            self._stop_pending = True
             stop_worker = threading.Thread(
-                target=self.stopGrpc, kwargs={'wait': True}, daemon=True
+                target=self.stopGrpc, kwargs={'wait': False}, daemon=True
             )
             stop_worker.start()
             return stop_worker
 
+        # pylint: disable=consider-using-with
+        acquired = self._stop_lock.acquire(blocking=False)
+        # pylint: enable=consider-using-with
+        if not acquired:
+            self._stop_pending = True
+            stop_worker = threading.Thread(
+                target=self.stopGrpc, kwargs={'wait': True}, daemon=True
+            )
+            stop_worker.start()
+            if not wait:
+                return stop_worker
+            stop_worker.join()
+            return None
+
         try:
+            self._stop_pending = True
             if self._stop_thread is not None:
                 stop_thread = self._stop_thread
             elif self._stop_event is not None:

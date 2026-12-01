@@ -24,7 +24,6 @@ from concurrent import futures
 import gzip
 import socket
 import struct
-import sys
 import threading
 import time
 import unittest
@@ -44,6 +43,7 @@ _CueStub = rpc.stub_factory(cue_pb2, "CueInterface")
 _HostStub = rpc.stub_factory(host_pb2, "HostInterface")
 
 
+# pylint: disable=too-few-public-methods
 class _MiniHttp2GrpcServer(object):
     """Minimal HTTP/2 gRPC test server for low-level transport tests."""
 
@@ -74,6 +74,7 @@ class _MiniHttp2GrpcServer(object):
             t.start()
             self._threads.append(t)
 
+    # pylint: disable=too-many-branches
     def _send_grpc_response(self, conn_sock, conn, stream_id, status, message, resp_payload):
         if status != rpc.StatusCode.OK:
             trailers = [
@@ -555,6 +556,7 @@ class RpcTransportTests(unittest.TestCase):
             lsock.close()
             t.join(timeout=1.0)
 
+    # pylint: disable=too-many-branches
     def test_server_http_415_and_graceful_stop_and_zero_limits(self):
         class _Servicer(object):
             def __init__(self):

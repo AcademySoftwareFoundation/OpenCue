@@ -317,9 +317,13 @@ class _Http2ClientConnection(object):
                 sock.connect(sa)
 
                 # Recompute remaining timeout after connect so operations do not reuse stale timeout
-                remaining = deadline - time.monotonic() if deadline is not None else None
+                remaining = (
+                    deadline - time.monotonic() if deadline is not None else None
+                )
                 if deadline is not None and remaining <= 0:
-                    raise TimeoutError("Deadline exceeded after establishing connection")
+                    raise TimeoutError(
+                        "Deadline exceeded after establishing connection"
+                    )
                 if remaining is not None:
                     sock.settimeout(remaining)
 
@@ -329,7 +333,9 @@ class _Http2ClientConnection(object):
                     pass
 
                 self._sock = sock
-                config = h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
+                config = h2.config.H2Configuration(
+                    client_side=True, header_encoding="utf-8"
+                )
                 self._conn = h2.connection.H2Connection(config=config)
                 self._conn.initiate_connection()
                 self._flush(deadline=deadline)
@@ -383,7 +389,10 @@ class _Http2ClientConnection(object):
                 if deadline is not None and time.monotonic() >= deadline:
                     self.closed = True
                     return False
-                if max_duration is not None and (time.monotonic() - start_time) >= max_duration:
+                if (
+                    max_duration is not None
+                    and (time.monotonic() - start_time) >= max_duration
+                ):
                     break
                 try:
                     raw = self._sock.recv(65536)
@@ -1263,7 +1272,7 @@ class _ServerConnectionHandler(object):
             try:
                 encoding = headers.get("grpc-encoding")
                 req_bytes = _unframe_message(
-                    body, encoding=encoding, max_length=self._server._max_recv_length
+                    body, encoding=encoding, max_length=self._server.max_recv_length
                 )
                 request = req_cls.FromString(req_bytes)
             except RpcError as exc:
@@ -1304,6 +1313,7 @@ class _ServerConnectionHandler(object):
                 self._reset_streams.discard(stream_id)
             self._server.active_calls_decrement()
 
+    # pylint: disable=too-many-nested-blocks
     def serve(self):
         """Serves the connection until closed or server stops."""
         try:
@@ -1339,7 +1349,9 @@ class _ServerConnectionHandler(object):
                         for event in events:
                             if isinstance(event, h2.events.RequestReceived):
                                 hdrs = _decode_headers(event.headers)
-                                timeout_val = _parse_grpc_timeout(hdrs.get("grpc-timeout"))
+                                timeout_val = _parse_grpc_timeout(
+                                    hdrs.get("grpc-timeout")
+                                )
                                 deadline = (
                                     (time.monotonic() + timeout_val)
                                     if timeout_val is not None
@@ -1364,9 +1376,14 @@ class _ServerConnectionHandler(object):
                                 stream = self._streams.get(event.stream_id)
                                 if stream is not None and not stream.get("rejected"):
                                     if event.data:
-                                        max_len = self._server._max_recv_length
+                                        max_len = self._server.max_recv_length
                                         wire_bound = (
-                                            max(1048576, (max_len * 2) if max_len is not None else 0)
+                                            max(
+                                                1048576,
+                                                (max_len * 2)
+                                                if max_len is not None
+                                                else 0,
+                                            )
                                             if max_len is not None
                                             else None
                                         )
@@ -1512,12 +1529,12 @@ class Http2Server(object):
 
     def __init__(self, thread_pool, options=None):
         self._thread_pool = thread_pool
-        self._max_recv_length = self.DEFAULT_MAX_RECEIVE_MESSAGE_LENGTH
+        self.max_recv_length = self.DEFAULT_MAX_RECEIVE_MESSAGE_LENGTH
         if options:
             for key, value in options:
                 if key == "grpc.max_receive_message_length":
                     val = int(value)
-                    self._max_recv_length = val if val > 0 else None
+                    self.max_recv_length = val if val > 0 else None
         self._methods = {}
         self._methods_lock = threading.Lock()
         self._listen_socks = []
@@ -1686,6 +1703,6 @@ class Http2Server(object):
             thread.join(timeout=min(timeout, rem))
 
 
-def server(thread_pool, options=None, *_args, **_kwargs):
+def server(thread_pool, *args, options=None, **kwargs):
     """Creates and returns an Http2Server instance."""
     return Http2Server(thread_pool, options=options)
