@@ -97,6 +97,16 @@ class GroupDialogTests(unittest.TestCase):
 
         group.setMaxSlots.assert_not_called()
 
+    def test_unchangedMaxSlotsAboveOtherLimitsRangeIsNotSet(self):
+        # The other spin boxes stop at 30000; a larger slot limit must survive a save.
+        group = self._group(max_slots=50000)
+        dialog = self._modifyDialog(group)
+        self.assertEqual(50000, dialog._maxSlotsValue.value())
+
+        dialog.accept()
+
+        group.setMaxSlots.assert_not_called()
+
     def test_groupFromCuebotWithoutSlotsHasNoMaxSlots(self):
         # A Cuebot that predates slot-based booking doesn't send the limit.
         group = self._group()

@@ -27,6 +27,8 @@ from qtpy import QtWidgets
 
 import opencue
 
+import cuegui.Constants
+
 
 class GroupDialog(QtWidgets.QDialog):
     """Base class for group dialogs."""
@@ -101,7 +103,8 @@ class GroupDialog(QtWidgets.QDialog):
             (self._maxSlotsCheck, self._maxSlotsValue) = \
                 self.__createToggleSpinBox("Group Maximum Slots", 8,
                                            __modify and __maxSlots != -1,
-                                           __maxSlots if __maxSlots >= 0 else 1)
+                                           __maxSlots if __maxSlots >= 0 else 1,
+                                           maxValue=cuegui.Constants.QT_MAX_INT)
             self._maxSlotsValue.setToolTip(
                 "The maximum number of slots the group's slot-based layers may reserve.\n"
                 "0 rejects all slot work. Leave unchecked for no limit.")
@@ -136,10 +139,11 @@ class GroupDialog(QtWidgets.QDialog):
         return self.__createToggleInput(text, row, inputWidget, startEnabled)
 
     def __createToggleSpinBox(
-            self, text, row, startEnabled = False, currentValue = 0, minValue = 0):
+            self, text, row, startEnabled = False, currentValue = 0, minValue = 0,
+            maxValue = 30000):
         inputWidget = QtWidgets.QSpinBox(self)
         inputWidget.setEnabled(startEnabled)
-        inputWidget.setRange(minValue, 30000)
+        inputWidget.setRange(minValue, maxValue)
         inputWidget.setValue(currentValue)
         return self.__createToggleInput(text, row, inputWidget, startEnabled)
 
