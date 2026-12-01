@@ -2099,6 +2099,9 @@ class HostActions(AbstractActions):
 
         if choice:
             busy = self._hostsRunningFramesOnSlotModeChange(hosts, int(value))
+            # A failed lookup leaves it unknown whether a host runs frames, so change none.
+            if busy is None:
+                return
             if busy and not cuegui.Utils.questionBoxYesNo(
                     self._caller,
                     "Hosts Are Running Frames",
@@ -2121,7 +2124,8 @@ class HostActions(AbstractActions):
     def _hostsRunningFramesOnSlotModeChange(self, hosts, limit):
         """Returns the hosts that a new concurrent slots limit switches between slot-based
         and regular booking while they run frames, each as its name and frame count.
-        A slot frame reserves no cores, so only the host's procs show what it runs."""
+        A slot frame reserves no cores, so only the host's procs show what it runs.
+        Returns None if looking up a host's procs fails."""
         busy = []
         for host in hosts:
             isSlotHost = cuegui.Utils.getSlotLimit(host.data, "concurrent_slots_limit") >= 0
@@ -2129,6 +2133,9 @@ class HostActions(AbstractActions):
                 continue
             procs = self.cuebotCall(
                 host.getProcs, "Get Running Frames on %s Failed" % host.data.name)
+            # cuebotCall returns None on failure; an empty list means no running frames.
+            if procs is None:
+                return None
             if procs:
                 busy.append("%s (%d running frames)" % (host.data.name, len(procs)))
         return busy

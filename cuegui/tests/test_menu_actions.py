@@ -1587,6 +1587,22 @@ class HostActionsTests(unittest.TestCase):
         busy_host.setConcurrentSlotsLimit.assert_called_once_with(-1)
         idle_host.setConcurrentSlotsLimit.assert_called_once_with(-1)
 
+    @mock.patch('qtpy.QtWidgets.QMessageBox.critical')
+    @mock.patch('cuegui.Utils.questionBoxYesNo', return_value=True)
+    @mock.patch('qtpy.QtWidgets.QInputDialog.getInt', return_value=(4, True))
+    def test_setConcurrentSlotsLimitChangesNoHostWhenTheFrameLookupFails(
+            self, getIntMock, questionBoxMock, criticalMock):
+        idle_host = self._slotLimitHost('idle-host', -1, 0)
+        unknown_host = self._slotLimitHost('unknown-host', -1, 0)
+        unknown_host.getProcs.side_effect = opencue.exception.CueException('boom')
+
+        self.host_actions.setConcurrentSlotsLimit(rpcObjects=[idle_host, unknown_host])
+
+        criticalMock.assert_called_once()
+        questionBoxMock.assert_not_called()
+        idle_host.setConcurrentSlotsLimit.assert_not_called()
+        unknown_host.setConcurrentSlotsLimit.assert_not_called()
+
     @mock.patch('cuegui.Utils.questionBoxYesNo')
     @mock.patch('qtpy.QtWidgets.QInputDialog.getInt', return_value=(8, True))
     def test_setConcurrentSlotsLimitDoesNotWarnWhenTheModeStays(
