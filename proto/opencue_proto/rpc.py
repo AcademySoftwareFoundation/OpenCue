@@ -1517,7 +1517,7 @@ class Http2Server(object):
             for key, value in options:
                 if key == "grpc.max_receive_message_length":
                     val = int(value)
-                    self._max_recv_length = val if val >= 0 else None
+                    self._max_recv_length = val if val > 0 else None
         self._methods = {}
         self._methods_lock = threading.Lock()
         self._listen_socks = []
