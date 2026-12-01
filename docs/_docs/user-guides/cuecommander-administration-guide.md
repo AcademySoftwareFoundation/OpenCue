@@ -407,7 +407,7 @@ Configures facility-wide service definitions that specify resource requirements 
 - **Timeout**: Frame timeout in minutes
 - **Timeout LLU**: Timeout for last log update
 - **Out-Of-Memory (OOM) Increase MB**: Memory increase on out-of-memory
-- **Email on Failing Job**: Email the job's owner once per run when a job stops running with dead frames in a layer that uses this service
+- **Email on Failing Job**: Send an email when a job stops running with dead frames in a layer that uses this service. It goes to the job's configured email addresses, or to the job owner's address only if the job has none. Cuebot attempts it at most once per run of the job; if sending fails, the failure is logged and that run's email is not retried
 
 **Tags Section**:
 - Service tags for categorization

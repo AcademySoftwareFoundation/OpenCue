@@ -178,9 +178,13 @@ To edit and add services to OpenCue:
     You can modify the CPU, memory, and GPU requirements. You can also define
     the *tags* associated with this service.
 
-    Turn on **Email on Failing Job** to email the job's owner when a job stops
-    running with dead frames in a layer that uses this service. The email is
-    sent once per run of the job, so retried frames that fail again send it
-    again. A show's service override takes precedence over this setting.
+    Turn on **Email on Failing Job** to send an email when a job stops running
+    with dead frames in a layer that uses this service. It goes to the job's
+    configured email addresses, or to the job owner's address only if the job
+    has none. Cuebot attempts the email at most once per run of the job, and
+    delivery is not guaranteed: if sending fails, the failure is logged and
+    that run's email is not retried. Retried frames that fail again start a new
+    run, which gets its own attempt. A show's service override takes precedence
+    over this setting.
 
 1.  Click **Save** to push your changes to Cuebot.
