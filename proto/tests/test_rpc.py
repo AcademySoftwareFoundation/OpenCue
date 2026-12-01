@@ -667,14 +667,17 @@ class RpcTransportTests(unittest.TestCase):
             # Open a second pooled connection on channel2 before stopping the listener.
             host_stub2.GetHosts(host_pb2.HostGetHostsRequest(), timeout=5)
 
+            stop_started = threading.Event()
             stop_done = threading.Event()
 
             def run_stop():
-                srv.stop(grace=10.0)
+                stop_started.set()
+                srv.stop(grace=30.0)
                 stop_done.set()
 
             t_stop = threading.Thread(target=run_stop, daemon=True)
             t_stop.start()
+            self.assertTrue(stop_started.wait(timeout=5.0))
             stop_deadline = time.monotonic() + 5.0
             while not srv.is_stopped and time.monotonic() < stop_deadline:
                 time.sleep(0.01)
