@@ -270,24 +270,65 @@ class Network(object):
         self.grpcServer = None
         self.channel = None
         self._stop_thread = None
+        self._stop_event = None
         self._stop_lock = threading.Lock()
 
     def start_grpc(self):
         """Starts the gRPC server."""
-        self.grpcServer = GrpcServer(self.rqCore)
-        self.grpcServer.serveForever()
+        with self._stop_lock:
+            self._stop_thread = None
+            self._stop_event = None
+            self.grpcServer = GrpcServer(self.rqCore)
+            grpc_server = self.grpcServer
+        grpc_server.serveForever()
 
     def stopGrpc(self, wait=True):
         """Stops the gRPC server."""
+        server_to_stop = None
+        stop_thread = None
+        stop_event = None
+        is_sync_initiator = False
+
         with self._stop_lock:
-            if self.grpcServer:
-                if self._stop_thread is None:
-                    self._stop_thread = self.grpcServer.shutdown(wait=wait)
+            if self._stop_thread is not None:
                 stop_thread = self._stop_thread
-                self.grpcServer = None
-                if wait and stop_thread is not None:
-                    stop_thread.join()
-                return stop_thread
+            elif self._stop_event is not None:
+                stop_event = self._stop_event
+            elif self.grpcServer is not None:
+                if wait:
+                    server_to_stop = self.grpcServer
+                    self.grpcServer = None
+                    stop_event = threading.Event()
+                    self._stop_event = stop_event
+                    is_sync_initiator = True
+                else:
+                    self._stop_thread = self.grpcServer.shutdown(wait=False)
+                    stop_thread = self._stop_thread
+                    self.grpcServer = None
+
+        if is_sync_initiator:
+            try:
+                server_to_stop.shutdown(wait=True)
+            finally:
+                stop_event.set()
+                with self._stop_lock:
+                    if self._stop_event is stop_event:
+                        self._stop_event = None
+            return None
+
+        if stop_event is not None:
+            if wait:
+                stop_event.wait()
+            return None
+
+        if stop_thread is not None:
+            if wait:
+                stop_thread.join()
+                with self._stop_lock:
+                    if self._stop_thread is stop_thread:
+                        self._stop_thread = None
+            return stop_thread
+
         return None
 
     def closeChannel(self):
