@@ -916,7 +916,7 @@ class Http2Channel(object):
             conn.close()
         try:
             conn = _Http2ClientConnection(self._host, self._port, deadline=deadline)
-        except socket.timeout:
+        except (socket.timeout, TimeoutError):
             raise RpcError(StatusCode.DEADLINE_EXCEEDED, "Connection timed out")
         except OSError as exc:
             raise RpcError(
