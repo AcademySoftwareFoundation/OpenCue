@@ -291,7 +291,9 @@ class Network(object):
         stop_event = None
         is_sync_initiator = False
 
+        # pylint: disable=consider-using-with
         acquired = self._stop_lock.acquire(blocking=False)
+        # pylint: enable=consider-using-with
         if not acquired:
             if not wait:
                 return None
