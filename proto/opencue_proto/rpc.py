@@ -294,6 +294,7 @@ class _Http2ClientConnection(object):
         self.closed = False
         self._protocol_closed = False
         self._sock = None
+        self._conn = None
 
         try:
             addr_info = socket.getaddrinfo(
@@ -303,43 +304,50 @@ class _Http2ClientConnection(object):
             raise OSError("Failed to resolve %s:%d: %s" % (host, port, exc))
 
         last_err = None
-        for family, socktype, proto, _, sockaddr in addr_info:
-            remaining = self._remaining_timeout(deadline) if deadline is not None else None
+        for af, socktype, proto, _, sa in addr_info:
+            remaining = deadline - time.monotonic() if deadline is not None else None
+            if deadline is not None and remaining <= 0:
+                raise TimeoutError("Deadline exceeded while connecting to remote host")
+
+            sock = None
             try:
-                sock = socket.socket(family, socktype, proto)
+                sock = socket.socket(af, socktype, proto)
                 if remaining is not None:
                     sock.settimeout(remaining)
-                sock.connect(sockaddr)
+                sock.connect(sa)
+
+                # Recompute remaining timeout after connect so operations do not reuse stale timeout
+                remaining = deadline - time.monotonic() if deadline is not None else None
+                if deadline is not None and remaining <= 0:
+                    raise TimeoutError("Deadline exceeded after establishing connection")
+                if remaining is not None:
+                    sock.settimeout(remaining)
+
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+
                 self._sock = sock
+                config = h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
+                self._conn = h2.connection.H2Connection(config=config)
+                self._conn.initiate_connection()
+                self._flush(deadline=deadline)
                 break
-            except (OSError, socket.timeout) as exc:
+            except (OSError, TimeoutError) as err:
+                last_err = err
                 if sock is not None:
                     try:
                         sock.close()
                     except OSError:
                         pass
-                last_err = exc
-                if deadline is not None and (deadline - time.monotonic()) <= 0:
-                    raise RpcError(StatusCode.DEADLINE_EXCEEDED, "Deadline exceeded")
-                continue
+                self._sock = None
+                self._conn = None
 
         if self._sock is None:
-            if isinstance(last_err, socket.timeout):
+            if last_err is not None:
                 raise last_err
-            raise last_err or OSError("Could not connect to %s:%d" % (host, port))
-
-        try:
-            self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            pass
-        try:
-            config = h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
-            self._conn = h2.connection.H2Connection(config=config)
-            self._conn.initiate_connection()
-            self._flush(deadline=deadline)
-        except Exception:
-            self.close()
-            raise
+            raise OSError(f"Could not connect to {host}:{port}")
 
     def is_readable_or_closed(self):
         """Checks if connection has incoming data or EOF without blocking."""
