@@ -157,6 +157,28 @@ public class JobSpecTests extends AbstractTransactionalJUnit4SpringContextTests 
     }
 
     @Test
+    public void testParseNegativeSlotsRequired() {
+        String xml = readJobSpec("jobspec_1_16.xml").replace("<slots_required>2</slots_required>",
+                "<slots_required>-1</slots_required>");
+        try {
+            jobLauncher.parse(xml);
+            fail("Expected exception");
+        } catch (SpecBuilderException e) {
+            assertEquals("error, the layer slot_layer has a negative slots_required: -1",
+                    e.getMessage());
+        }
+    }
+
+    @Test
+    public void testParseZeroSlotsRequiredBooksCores() {
+        String xml = readJobSpec("jobspec_1_16.xml").replace("<slots_required>2</slots_required>",
+                "<slots_required>0</slots_required>");
+        JobSpec spec = jobLauncher.parse(xml);
+        assertEquals(0,
+                spec.getJobs().get(0).getBuildableLayers().get(0).layerDetail.slotsRequired);
+    }
+
+    @Test
     public void testParseSpecBeforeSlotsBooksCores() {
         // A spec older than cjsl-1.16 cannot set slots_required, so every layer books cores.
         JobSpec spec = jobLauncher.parse(readJobSpec("jobspec_1_13.xml"));

@@ -443,6 +443,12 @@ public class JobSpec {
             String slotsRequired = layerTag.getChildTextTrim("slots_required");
             if (slotsRequired != null && !slotsRequired.isEmpty()) {
                 layer.slotsRequired = Integer.parseInt(slotsRequired);
+                // 0 means the layer books cores. A negative count matches neither the core nor
+                // the slot dispatch path, so its frames would never run.
+                if (layer.slotsRequired < 0) {
+                    throw new SpecBuilderException("error, the layer " + layer.name
+                            + " has a negative slots_required: " + layer.slotsRequired);
+                }
             }
 
             /*
