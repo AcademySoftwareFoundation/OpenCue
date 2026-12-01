@@ -308,7 +308,7 @@ class Network(object):
         if self._start_thread_id == current_thread:
             self._stop_pending = True
             stop_worker = threading.Thread(
-                target=self.stopGrpc, kwargs={'wait': False}, daemon=True
+                target=self.stopGrpc, kwargs={'wait': True}, daemon=True
             )
             stop_worker.start()
             return stop_worker
