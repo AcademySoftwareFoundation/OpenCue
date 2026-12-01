@@ -17,6 +17,8 @@ package com.imageworks.spcue.servant;
 
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.env.Environment;
 import org.springframework.dao.EmptyResultDataAccessException;
 
 import com.imageworks.spcue.FrameEntity;
@@ -81,6 +83,8 @@ import com.imageworks.spcue.service.JobManagerSupport;
 import com.imageworks.spcue.service.LocalBookingSupport;
 import com.imageworks.spcue.service.Whiteboard;
 
+import static com.imageworks.spcue.servant.ServantUtil.attemptChange;
+
 public class ManageFrame extends FrameInterfaceGrpc.FrameInterfaceImplBase {
 
     private JobManager jobManager;
@@ -91,6 +95,9 @@ public class ManageFrame extends FrameInterfaceGrpc.FrameInterfaceImplBase {
     private Whiteboard whiteboard;
     private LocalBookingSupport localBookingSupport;
     private FrameSearchFactory frameSearchFactory;
+    private final String property = "frame.finished_jobs_readonly";
+    @Autowired
+    private Environment env;
 
     @Override
     public void findFrame(FrameFindFrameRequest request,
@@ -152,10 +159,13 @@ public class ManageFrame extends FrameInterfaceGrpc.FrameInterfaceImplBase {
     public void retry(FrameRetryRequest request,
             StreamObserver<FrameRetryResponse> responseObserver) {
         FrameEntity frame = getFrameEntity(request.getFrame());
-        manageQueue.execute(new DispatchRetryFrames(frameSearchFactory.create(frame),
-                new Source(request.toString()), jobManagerSupport));
-        responseObserver.onNext(FrameRetryResponse.newBuilder().build());
-        responseObserver.onCompleted();
+        // Retrying moves a finished job back to pending, as JobInterface.RetryFrames does.
+        if (attemptChange(env, property, jobManager, frame, responseObserver)) {
+            manageQueue.execute(new DispatchRetryFrames(frameSearchFactory.create(frame),
+                    new Source(request.toString()), jobManagerSupport));
+            responseObserver.onNext(FrameRetryResponse.newBuilder().build());
+            responseObserver.onCompleted();
+        }
     }
 
     @Override
