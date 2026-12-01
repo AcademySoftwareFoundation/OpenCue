@@ -314,7 +314,7 @@ class Network(object):
             return stop_worker
 
         # pylint: disable=consider-using-with
-        acquired = self._stop_lock.acquire(blocking=False)
+        acquired = self._stop_lock.acquire(blocking=wait)
         # pylint: enable=consider-using-with
         if not acquired:
             self._stop_pending = True
@@ -322,10 +322,7 @@ class Network(object):
                 target=self.stopGrpc, kwargs={'wait': True}, daemon=True
             )
             stop_worker.start()
-            if not wait:
-                return stop_worker
-            stop_worker.join()
-            return None
+            return stop_worker
 
         try:
             self._stop_pending = True
