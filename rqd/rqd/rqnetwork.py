@@ -316,8 +316,10 @@ class Network(object):
                         self._stop_event = None
             return None
 
+        # in __init__: self._stop_initiator = None
+        # when becoming sync initiator: self._stop_initiator = threading.get_ident()
         if stop_event is not None:
-            if wait:
+            if wait and self._stop_initiator != threading.get_ident():
                 stop_event.wait()
                 return None
             waiter = threading.Thread(target=stop_event.wait, daemon=True)
