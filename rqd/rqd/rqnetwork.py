@@ -271,6 +271,7 @@ class Network(object):
         self.channel = None
         self._stop_thread = None
         self._stop_event = None
+        self._stop_initiator = None
         self._stop_lock = threading.Lock()
 
     def start_grpc(self):
@@ -278,6 +279,7 @@ class Network(object):
         with self._stop_lock:
             self._stop_thread = None
             self._stop_event = None
+            self._stop_initiator = None
             self.grpcServer = GrpcServer(self.rqCore)
             grpc_server = self.grpcServer
         grpc_server.serveForever()
@@ -300,6 +302,7 @@ class Network(object):
                     self.grpcServer = None
                     stop_event = threading.Event()
                     self._stop_event = stop_event
+                    self._stop_initiator = threading.get_ident()
                     is_sync_initiator = True
                 else:
                     self._stop_thread = self.grpcServer.shutdown(wait=False)
@@ -314,6 +317,7 @@ class Network(object):
                 with self._stop_lock:
                     if self._stop_event is stop_event:
                         self._stop_event = None
+                        self._stop_initiator = None
             return None
 
         # in __init__: self._stop_initiator = None
