@@ -47,8 +47,9 @@ _HostStub = rpc.stub_factory(host_pb2, "HostInterface")
 class _MiniHttp2GrpcServer(object):
     """Minimal HTTP/2 gRPC test server for low-level transport tests."""
 
-    def __init__(self, handler):
+    def __init__(self, handler, on_conn_close=None):
         self._handler = handler
+        self._on_conn_close = on_conn_close
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind(("127.0.0.1", 0))
@@ -191,6 +192,8 @@ class _MiniHttp2GrpcServer(object):
                 conn_sock.close()
             except OSError:
                 pass
+            if self._on_conn_close is not None:
+                self._on_conn_close()
 
     def stop(self):
         self._stop.set()
@@ -334,24 +337,23 @@ class RpcTransportTests(unittest.TestCase):
 
     def test_stale_pooled_connection_reconnects(self):
         calls = [0]
-        closed_event = threading.Event()
+        socket_closed_event = threading.Event()
 
         def handler(_headers, _payload):
             calls[0] += 1
             resp = cue_pb2.CueGetSystemStatsResponse(
                 stats=cue_pb2.SystemStats(booked_procs=calls[0])
             )
-            if calls[0] == 1:
-                closed_event.set()
             return rpc.StatusCode.OK, "", resp.SerializeToString(), (calls[0] == 1)
 
-        srv = _MiniHttp2GrpcServer(handler)
+        srv = _MiniHttp2GrpcServer(
+            handler, on_conn_close=lambda: socket_closed_event.set()
+        )
         channel = rpc.insecure_channel("127.0.0.1:%d" % srv.port)
         try:
             stub = _CueStub(channel)
             first = stub.GetSystemStats(cue_pb2.CueGetSystemStatsRequest(), timeout=5)
-            self.assertTrue(closed_event.wait(timeout=2.0))
-            time.sleep(0.05)
+            self.assertTrue(socket_closed_event.wait(timeout=2.0))
             second = stub.GetSystemStats(cue_pb2.CueGetSystemStatsRequest(), timeout=5)
             self.assertEqual(1, first.stats.booked_procs)
             self.assertEqual(2, second.stats.booked_procs)
