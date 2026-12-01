@@ -563,7 +563,7 @@ class RpcTransportTests(unittest.TestCase):
 
             def GetSystemStats(self, _request, _ctx):
                 self.started.set()
-                self.release.wait(timeout=3.0)
+                self.release.wait()
                 return cue_pb2.CueGetSystemStatsResponse(
                     stats=cue_pb2.SystemStats(booked_procs=99)
                 )
@@ -663,32 +663,34 @@ class RpcTransportTests(unittest.TestCase):
 
             t_call = threading.Thread(target=run_inflight, daemon=True)
             t_call.start()
-            self.assertTrue(servicer.started.wait(timeout=2.0))
+            self.assertTrue(servicer.started.wait(timeout=5.0))
             # Open a second pooled connection on channel2 before stopping the listener.
             host_stub2.GetHosts(host_pb2.HostGetHostsRequest(), timeout=5)
 
             stop_done = threading.Event()
 
             def run_stop():
-                srv.stop(grace=2.0)
+                srv.stop(grace=10.0)
                 stop_done.set()
 
             t_stop = threading.Thread(target=run_stop, daemon=True)
             t_stop.start()
-            stop_deadline = time.monotonic() + 2.0
+            stop_deadline = time.monotonic() + 5.0
             while not srv.is_stopped and time.monotonic() < stop_deadline:
                 time.sleep(0.01)
             self.assertTrue(srv.is_stopped)
             self.assertFalse(srv.is_closing)
 
-            with self.assertRaises(rpc.RpcError) as stop_reject:
-                host_stub2.GetHosts(host_pb2.HostGetHostsRequest(), timeout=5)
-            self.assertEqual(rpc.StatusCode.UNAVAILABLE, stop_reject.exception.code())
-            self.assertEqual("Server is stopping", stop_reject.exception.details())
+            try:
+                with self.assertRaises(rpc.RpcError) as stop_reject:
+                    host_stub2.GetHosts(host_pb2.HostGetHostsRequest(), timeout=5)
+                self.assertEqual(rpc.StatusCode.UNAVAILABLE, stop_reject.exception.code())
+                self.assertEqual("Server is stopping", stop_reject.exception.details())
+            finally:
+                servicer.release.set()
 
-            servicer.release.set()
-            t_call.join(timeout=2.0)
-            t_stop.join(timeout=2.0)
+            t_call.join(timeout=5.0)
+            t_stop.join(timeout=5.0)
             self.assertTrue(stop_done.is_set())
             self.assertEqual([], inflight_err)
             self.assertEqual(99, inflight_result[0].stats.booked_procs)

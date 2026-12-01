@@ -1,4 +1,3 @@
-
 """
 Custom build script for building the package
 """
@@ -37,8 +36,10 @@ class CustomBuildHook(BuildHookInterface):
         # Compile protocol buffers
         proto_dir = os.path.join(self.root, "src")
         output_dir = os.path.join(self.root, "opencue_proto")
-        if not os.path.exists(output_dir):
-            os.makedirs(output_dir)
+
+        for stale_file in glob.glob(os.path.join(output_dir, "*_pb2*.py")):
+            os.remove(stale_file)
+
         proto_files = [f for f in os.listdir(proto_dir) if f.endswith(".proto")]
 
         if not proto_files:

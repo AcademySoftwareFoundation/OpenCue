@@ -291,7 +291,17 @@ class Network(object):
         stop_event = None
         is_sync_initiator = False
 
-        with self._stop_lock:
+        acquired = self._stop_lock.acquire(blocking=False)
+        if not acquired:
+            if not wait:
+                return None
+            stop_worker = threading.Thread(
+                target=self.stopGrpc, kwargs={'wait': True}, daemon=True
+            )
+            stop_worker.start()
+            return stop_worker
+
+        try:
             if self._stop_thread is not None:
                 stop_thread = self._stop_thread
             elif self._stop_event is not None:
@@ -308,6 +318,8 @@ class Network(object):
                     self._stop_thread = self.grpcServer.shutdown(wait=False)
                     stop_thread = self._stop_thread
                     self.grpcServer = None
+        finally:
+            self._stop_lock.release()
 
         if is_sync_initiator:
             try:
@@ -320,8 +332,6 @@ class Network(object):
                         self._stop_initiator = None
             return None
 
-        # in __init__: self._stop_initiator = None
-        # when becoming sync initiator: self._stop_initiator = threading.get_ident()
         if stop_event is not None:
             if wait and self._stop_initiator != threading.get_ident():
                 stop_event.wait()

@@ -293,16 +293,53 @@ class _Http2ClientConnection(object):
         self.port = port
         self.closed = False
         self._protocol_closed = False
-        remaining = self._remaining_timeout(deadline) if deadline is not None else None
-        self._sock = socket.create_connection((host, port), timeout=remaining)
+        self._sock = None
+
+        try:
+            addr_info = socket.getaddrinfo(
+                host, port, socket.AF_UNSPEC, socket.SOCK_STREAM
+            )
+        except socket.gaierror as exc:
+            raise OSError("Failed to resolve %s:%d: %s" % (host, port, exc))
+
+        last_err = None
+        for family, socktype, proto, _, sockaddr in addr_info:
+            remaining = self._remaining_timeout(deadline) if deadline is not None else None
+            try:
+                sock = socket.socket(family, socktype, proto)
+                if remaining is not None:
+                    sock.settimeout(remaining)
+                sock.connect(sockaddr)
+                self._sock = sock
+                break
+            except (OSError, socket.timeout) as exc:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                last_err = exc
+                if deadline is not None and (deadline - time.monotonic()) <= 0:
+                    raise RpcError(StatusCode.DEADLINE_EXCEEDED, "Deadline exceeded")
+                continue
+
+        if self._sock is None:
+            if isinstance(last_err, socket.timeout):
+                raise last_err
+            raise last_err or OSError("Could not connect to %s:%d" % (host, port))
+
         try:
             self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
-        config = h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
-        self._conn = h2.connection.H2Connection(config=config)
-        self._conn.initiate_connection()
-        self._flush()
+        try:
+            config = h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
+            self._conn = h2.connection.H2Connection(config=config)
+            self._conn.initiate_connection()
+            self._flush(deadline=deadline)
+        except Exception:
+            self.close()
+            raise
 
     def is_readable_or_closed(self):
         """Checks if connection has incoming data or EOF without blocking."""
@@ -478,6 +515,11 @@ class _Http2ClientConnection(object):
         stream_ended = False
         stream_reset = None
         request_ended = False
+        compressed_wire_bound = (
+            max(1048576, (max_recv_length * 2) if max_recv_length is not None else 0)
+            if max_recv_length is not None
+            else None
+        )
 
         def _process_events(events):
             nonlocal \
@@ -501,9 +543,9 @@ class _Http2ClientConnection(object):
                 ):
                     received_any = True
                     if event.data:
-                        if max_recv_length is not None and (
+                        if compressed_wire_bound is not None and (
                             cumulative_recv_len + len(event.data)
-                        ) > (max_recv_length + 5):
+                        ) > (compressed_wire_bound + 5):
                             try:
                                 self._conn.reset_stream(
                                     stream_id, error_code=h2.errors.ErrorCodes.CANCEL
@@ -608,8 +650,6 @@ class _Http2ClientConnection(object):
             self.closed = True
             if trailing_headers and not stream_ended:
                 stream_ended = True
-            elif reused and not received_any:
-                raise _StaleConnectionError(str(exc))
             else:
                 raise RpcError(StatusCode.UNAVAILABLE, str(exc))
         except socket.timeout:
@@ -617,8 +657,6 @@ class _Http2ClientConnection(object):
             raise RpcError(StatusCode.DEADLINE_EXCEEDED, "Deadline exceeded")
         except OSError as exc:
             self.closed = True
-            if reused and not received_any:
-                raise _StaleConnectionError(str(exc))
             raise RpcError(StatusCode.UNAVAILABLE, str(exc))
 
         if (
@@ -645,6 +683,12 @@ class _Http2ClientConnection(object):
                 if reused and not received_any:
                     raise _StreamRefusedBeforeResponse("Stream refused")
                 raise RpcError(StatusCode.UNAVAILABLE, "Stream refused")
+            if stream_reset == h2.errors.ErrorCodes.ENHANCE_YOUR_CALM:
+                raise RpcError(StatusCode.RESOURCE_EXHAUSTED, "Enhance your calm")
+            if stream_reset == h2.errors.ErrorCodes.INADEQUATE_SECURITY:
+                raise RpcError(StatusCode.PERMISSION_DENIED, "Inadequate security")
+            if stream_reset == h2.errors.ErrorCodes.HTTP_1_1_REQUIRED:
+                raise RpcError(StatusCode.UNAVAILABLE, "HTTP/1.1 required")
             raise RpcError(
                 StatusCode.INTERNAL, "HTTP/2 stream reset: %s" % stream_reset
             )
@@ -765,11 +809,14 @@ class _UnaryUnaryMultiCallable(object):
 class Http2Channel(object):
     """Thread-safe pooled HTTP/2 gRPC channel."""
 
+    DEFAULT_MAX_RECEIVE_MESSAGE_LENGTH = 4 * 1024 * 1024
+
     def __init__(self, target, options=None, max_pool_size=16):
         self._host, self._port = _parse_target(target)
         self._max_send_length = None
-        self._max_recv_length = None
+        self._max_recv_length = self.DEFAULT_MAX_RECEIVE_MESSAGE_LENGTH
         if options:
+            has_recv_option = False
             for key, value in options:
                 if key == "grpc.max_send_message_length":
                     val = int(value)
@@ -777,6 +824,9 @@ class Http2Channel(object):
                 elif key == "grpc.max_receive_message_length":
                     val = int(value)
                     self._max_recv_length = val if val >= 0 else None
+                    has_recv_option = True
+            if not has_recv_option:
+                self._max_recv_length = self.DEFAULT_MAX_RECEIVE_MESSAGE_LENGTH
         self._max_pool_size = max_pool_size
         self._pool = deque()
         self._active = set()
@@ -856,7 +906,7 @@ class Http2Channel(object):
                     max_recv_length=self._max_recv_length,
                     reused=reused,
                 )
-            except (_StreamRefusedBeforeResponse, _StaleConnectionError):
+            except _StreamRefusedBeforeResponse:
                 conn.closed = True
                 self._release(conn)
                 conn = None
@@ -1167,6 +1217,12 @@ class _ServerConnectionHandler(object):
                 if self._closed or stream_id in self._reset_streams:
                     return
 
+            if self._server.is_closing or self._server.is_stopped:
+                self._send_trailers_only(
+                    stream_id, StatusCode.UNAVAILABLE, "Server is stopping"
+                )
+                return
+
             if deadline is not None and time.monotonic() >= deadline:
                 self._send_trailers_only(
                     stream_id,
@@ -1301,9 +1357,14 @@ class _ServerConnectionHandler(object):
                                 if stream is not None and not stream.get("rejected"):
                                     if event.data:
                                         max_len = self._server._max_recv_length
-                                        if max_len is not None and (
+                                        wire_bound = (
+                                            max(1048576, (max_len * 2) if max_len is not None else 0)
+                                            if max_len is not None
+                                            else None
+                                        )
+                                        if wire_bound is not None and (
                                             stream["bytes_received"] + len(event.data)
-                                        ) > (max_len + 5):
+                                        ) > (wire_bound + 5):
                                             stream["rejected"] = True
                                             stream["chunks"].clear()
                                             self._send_trailers_only_locked(
@@ -1608,14 +1669,7 @@ class Http2Server(object):
         with self._conn_lock:
             handlers = list(self._conn_handlers)
         for handler in handlers:
-            try:
-                handler._sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                handler._sock.close()
-            except OSError:
-                pass
+            handler.close()
 
         timeout = min(grace, 2.0) if grace is not None else 0.5
         join_deadline = time.monotonic() + (grace if grace is not None else 1.0) + timeout
