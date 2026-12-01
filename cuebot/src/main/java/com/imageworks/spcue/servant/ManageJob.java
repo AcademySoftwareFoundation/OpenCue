@@ -369,10 +369,13 @@ public class ManageJob extends JobInterfaceGrpc.JobInterfaceImplBase {
     public void setMaxSlots(JobSetMaxSlotsRequest request,
             StreamObserver<JobSetMaxSlotsResponse> responseObserver) {
         try {
-            setupJobData(request.getJob());
-            if (attemptChange(env, property, jobManager, job, responseObserver)) {
+            // Resolve the job per request; the shared job field can be overwritten by
+            // concurrent calls on this servant.
+            JobManager requestJobManager = jobManagerSupport.getJobManager();
+            JobInterface requestJob = requestJobManager.getJob(request.getJob().getId());
+            if (attemptChange(env, property, requestJobManager, requestJob, responseObserver)) {
                 // Slots are whole counts, no core-unit conversion.
-                jobDao.updateMaxSlots(job, request.getVal());
+                jobDao.updateMaxSlots(requestJob, request.getVal());
                 responseObserver.onNext(JobSetMaxSlotsResponse.newBuilder().build());
                 responseObserver.onCompleted();
             }
