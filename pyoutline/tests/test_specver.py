@@ -130,3 +130,21 @@ class SpecVersiondTest(unittest.TestCase):
         spec = self._makeSlotSpec(0)
         self.assertIn("cjsl-1.15.dtd", spec)
         self.assertIsNone(Et.fromstring(spec).find("job/layers/layer/slots_required"))
+
+    def test_skipped_slot_layer_keeps_the_configured_version(self):
+        # A slot layer whose range misses the job's range isn't emitted, so it
+        # mustn't make the job need a Cuebot with slot-based booking.
+        outline.config.set("outline", "spec_version", "1.15")
+        outline.Outline.current = None
+        ol = outline.Outline(name="spec_version_test", frame_range="1-10")
+        ol.add_layer(outline.modules.shell.Shell("core_layer", command=["/bin/ls"]))
+        slot_layer = outline.modules.shell.Shell(
+            "slot_layer", command=["/bin/ls"], range="100-110")
+        slot_layer.set_arg("slots_required", 2)
+        ol.add_layer(slot_layer)
+
+        spec = outline.cuerun.OutlineLauncher(ol).serialize()
+
+        self.assertIn("cjsl-1.15.dtd", spec)
+        layers = Et.fromstring(spec).findall("job/layers/layer")
+        self.assertEqual(["core_layer"], [layer.get("name") for layer in layers])

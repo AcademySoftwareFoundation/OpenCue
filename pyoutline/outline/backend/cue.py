@@ -237,11 +237,13 @@ def _serialize(launcher, use_pycuerun):
 
     spec_version = Version(outline.config.get("outline", "spec_version"))
     # Slot layers need cjsl-1.16, which a Cuebot without slot-based booking doesn't
-    # have. Only a job with one declares it, so every other job keeps the configured
-    # version and launches on any Cuebot.
+    # have. Only a job that emits one declares it, so every other job keeps the
+    # configured version and launches on any Cuebot. The filter matches the layers
+    # the loop below skips.
     if spec_version < Version("1.16") and any(
             layer.get_arg("slots_required") for layer in ol.get_layers()
-            if layer.get_arg("register") and not layer.get_parent()):
+            if layer.get_arg("register") and not layer.get_parent()
+            and layer.get_frame_range()):
         spec_version = Version("1.16")
 
     root = Et.Element("spec")
