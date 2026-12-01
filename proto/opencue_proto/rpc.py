@@ -21,6 +21,7 @@ from __future__ import division
 from __future__ import print_function
 
 from collections import deque
+import concurrent.futures
 import enum
 import logging
 import base64
@@ -285,6 +286,11 @@ class _StaleConnectionError(Exception):
     """Internal error when a reused connection is reset/dropped before any response."""
 
 
+_DNS_RESOLVER_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=8, thread_name_prefix="opencue_dns_resolver"
+)
+
+
 class _Http2ClientConnection(object):
     """Single synchronous HTTP/2 client connection managed via h2."""
 
@@ -296,10 +302,17 @@ class _Http2ClientConnection(object):
         self._sock = None
         self._conn = None
 
+        remaining_res = deadline - time.monotonic() if deadline is not None else None
+        if deadline is not None and remaining_res <= 0:
+            raise TimeoutError("Deadline exceeded before resolving remote host")
+
         try:
-            addr_info = socket.getaddrinfo(
-                host, port, socket.AF_UNSPEC, socket.SOCK_STREAM
+            future = _DNS_RESOLVER_EXECUTOR.submit(
+                socket.getaddrinfo, host, port, socket.AF_UNSPEC, socket.SOCK_STREAM
             )
+            addr_info = future.result(timeout=remaining_res)
+        except concurrent.futures.TimeoutError:
+            raise TimeoutError("Deadline exceeded while resolving remote host")
         except socket.gaierror as exc:
             raise OSError("Failed to resolve %s:%d: %s" % (host, port, exc))
 
@@ -307,7 +320,8 @@ class _Http2ClientConnection(object):
         for af, socktype, proto, _, sa in addr_info:
             remaining = deadline - time.monotonic() if deadline is not None else None
             if deadline is not None and remaining <= 0:
-                raise TimeoutError("Deadline exceeded while connecting to remote host")
+                last_err = TimeoutError("Deadline exceeded while connecting to remote host")
+                break
 
             sock = None
             try:
@@ -338,11 +352,27 @@ class _Http2ClientConnection(object):
                 )
                 self._conn = h2.connection.H2Connection(config=config)
                 self._conn.initiate_connection()
+
+                remaining = (
+                    deadline - time.monotonic() if deadline is not None else None
+                )
+                if deadline is not None and remaining <= 0:
+                    raise TimeoutError(
+                        "Deadline exceeded before flushing HTTP/2 preface"
+                    )
+                if remaining is not None:
+                    sock.settimeout(remaining)
+
                 self._flush(deadline=deadline)
                 break
             except (OSError, TimeoutError) as err:
                 last_err = err
-                if sock is not None:
+                if self._sock is not None:
+                    try:
+                        self._sock.close()
+                    except OSError:
+                        pass
+                elif sock is not None:
                     try:
                         sock.close()
                     except OSError:
