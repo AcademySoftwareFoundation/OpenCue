@@ -289,6 +289,37 @@ class _StaleConnectionError(Exception):
 _DNS_RESOLVER_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     max_workers=8, thread_name_prefix="opencue_dns_resolver"
 )
+_DNS_RESOLVER_SLOTS = threading.BoundedSemaphore(8)
+
+
+def _resolve_with_deadline(host, port, deadline):
+    def remaining():
+        return None if deadline is None else max(0, deadline - time.monotonic())
+
+    timeout = remaining()
+    if timeout == 0 or not _DNS_RESOLVER_SLOTS.acquire(timeout=timeout):
+        raise TimeoutError("Deadline exceeded waiting for DNS resolver")
+
+    def resolve():
+        try:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Deadline exceeded before resolving remote host")
+            return socket.getaddrinfo(
+                host, port, socket.AF_UNSPEC, socket.SOCK_STREAM
+            )
+        finally:
+            _DNS_RESOLVER_SLOTS.release()
+
+    try:
+        future = _DNS_RESOLVER_EXECUTOR.submit(resolve)
+    except BaseException:
+        _DNS_RESOLVER_SLOTS.release()
+        raise
+
+    try:
+        return future.result(timeout=remaining())
+    except concurrent.futures.TimeoutError:
+        raise TimeoutError("Deadline exceeded while resolving remote host")
 
 
 class _Http2ClientConnection(object):
@@ -302,17 +333,8 @@ class _Http2ClientConnection(object):
         self._sock = None
         self._conn = None
 
-        remaining_res = deadline - time.monotonic() if deadline is not None else None
-        if deadline is not None and remaining_res <= 0:
-            raise TimeoutError("Deadline exceeded before resolving remote host")
-
         try:
-            future = _DNS_RESOLVER_EXECUTOR.submit(
-                socket.getaddrinfo, host, port, socket.AF_UNSPEC, socket.SOCK_STREAM
-            )
-            addr_info = future.result(timeout=remaining_res)
-        except concurrent.futures.TimeoutError:
-            raise TimeoutError("Deadline exceeded while resolving remote host")
+            addr_info = _resolve_with_deadline(host, port, deadline)
         except socket.gaierror as exc:
             raise OSError("Failed to resolve %s:%d: %s" % (host, port, exc))
 
