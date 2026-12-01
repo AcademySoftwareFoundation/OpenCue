@@ -385,10 +385,10 @@ class RqCore(object):
             threading.Thread(target=_exit_after_stop, daemon=True).start()
 
     def handleExit(self, signalnum, flag):
-        """Shutdown threads and exit RQD."""
+        """Start shutdown outside the signal handler."""
         del signalnum
         del flag
-        self.shutdown()
+        threading.Thread(target=self.shutdown, daemon=False).start()
 
     def launchFrame(self, runFrame):
         """This will setup for the launch the frame specified in the arguments.
