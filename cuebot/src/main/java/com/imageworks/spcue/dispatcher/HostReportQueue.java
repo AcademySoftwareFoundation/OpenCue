@@ -15,99 +15,109 @@
 
 package com.imageworks.spcue.dispatcher;
 
-import java.lang.ref.WeakReference;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import com.imageworks.spcue.grpc.report.HostReport;
-import com.google.common.cache.Cache;
-import com.google.common.cache.CacheBuilder;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.LogManager;
 
 import com.imageworks.spcue.dispatcher.commands.DispatchHandleHostReport;
-import com.imageworks.spcue.util.CueUtil;
 
+/**
+ * Thread pool for host reports. A host report is a snapshot of the host, so while a host has a
+ * report waiting in the queue, a newer report from the same host replaces it instead of taking
+ * another slot.
+ */
 public class HostReportQueue extends ThreadPoolExecutor {
 
     private static final Logger logger = LogManager.getLogger(HostReportQueue.class);
-    private QueueRejectCounter rejectCounter = new QueueRejectCounter();
-    private AtomicBoolean isShutdown = new AtomicBoolean(false);
-    private int queueCapacity;
+    private final QueueRejectCounter rejectCounter;
+    private final AtomicBoolean isShutdown = new AtomicBoolean(false);
+    private final int queueCapacity;
     private long shutdownDrainMs = 60000;
 
-    private Cache<String, HostReportWrapper> hostMap =
-            CacheBuilder.newBuilder().expireAfterWrite(1, TimeUnit.HOURS).build();
-
-    /**
-     * Wrapper around protobuf object HostReport to add reportTi
-     */
-    private class HostReportWrapper {
-        private final HostReport hostReport;
-        private final WeakReference<DispatchHandleHostReport> reportTaskRef;
-        public long taskTime = System.currentTimeMillis();
-
-        public HostReportWrapper(HostReport hostReport, DispatchHandleHostReport reportTask) {
-            this.hostReport = hostReport;
-            this.reportTaskRef = new WeakReference<>(reportTask);
-        }
-
-        public HostReport getHostReport() {
-            return hostReport;
-        }
-
-        public DispatchHandleHostReport getReportTask() {
-            return reportTaskRef.get();
-        }
-
-        public long getTaskTime() {
-            return taskTime;
-        }
-    }
+    // Report tasks waiting in the queue, keyed by hostname. Removed when a task starts running.
+    private final ConcurrentHashMap<String, DispatchHandleHostReport> pending =
+            new ConcurrentHashMap<>();
 
     public HostReportQueue(int threadPoolSizeInitial, int threadPoolSizeMax, int queueSize) {
+        this("HostReportQueue", threadPoolSizeInitial, threadPoolSizeMax, queueSize);
+    }
+
+    /**
+     * @param name queue name used in logs
+     * @param threadPoolSizeInitial core number of threads
+     * @param threadPoolSizeMax maximum number of threads
+     * @param queueSize maximum number of tasks waiting in the queue
+     */
+    public HostReportQueue(String name, int threadPoolSizeInitial, int threadPoolSizeMax,
+            int queueSize) {
         super(threadPoolSizeInitial, threadPoolSizeMax, 10, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<Runnable>(queueSize));
-        this.setRejectedExecutionHandler(rejectCounter);
+        this.queueCapacity = queueSize;
+        this.rejectCounter = new QueueRejectCounter(name);
+        this.setRejectedExecutionHandler((r, executor) -> {
+            forget(r);
+            rejectCounter.rejectedExecution(r, executor);
+        });
     }
 
+    /**
+     * Queues a host report. If a report from the same host is still waiting in the queue, it is
+     * replaced by this one and no new task is queued. Boot reports are never merged. Reports are
+     * dropped while the queue is shutting down.
+     *
+     * @param newReport the report task to queue
+     */
     public void execute(DispatchHandleHostReport newReport) {
         if (isShutdown.get()) {
-            // HostReports should never be processed when the server is shutting down.
-            // Different from other queues, host reports are safe to be dropped and processing
-            // them could lead to an explosion of new tasks at the time when we want to drain
-            // the service.
+            // Host reports are safe to drop during shutdown, and processing them could create a
+            // burst of new tasks right when the service is trying to drain.
             return;
         }
-        HostReportWrapper oldWrappedReport = hostMap.getIfPresent(newReport.getKey());
-        // If hostReport exists on the cache and there's also a task waiting to be
-        // executed
-        // replace the old report by the new on, but refrain from creating another task
-        if (oldWrappedReport != null) {
-            DispatchHandleHostReport oldReport = oldWrappedReport.getReportTask();
-            if (oldReport != null) {
-                // Replace report, but keep the reference of the existing task
-                hostMap.put(newReport.getKey(),
-                        new HostReportWrapper(newReport.getHostReport(), oldReport));
-                return;
-            }
+        if (newReport.isBootReport()) {
+            super.execute(newReport);
+            return;
         }
-        hostMap.put(newReport.getKey(),
-                new HostReportWrapper(newReport.getHostReport(), newReport));
-        super.execute(newReport);
+        DispatchHandleHostReport queued =
+                pending.compute(newReport.getHostname(), (hostname, existing) -> {
+                    if (existing != null) {
+                        existing.replaceHostReport(newReport.getHostReport());
+                        return existing;
+                    }
+                    return newReport;
+                });
+        if (queued == newReport) {
+            super.execute(newReport);
+        }
     }
 
-    public HostReport removePendingHostReport(String key) {
-        if (key != null) {
-            HostReportWrapper r = hostMap.getIfPresent(key);
-            if (r != null) {
-                hostMap.asMap().remove(key, r);
-                return r.getHostReport();
+    /**
+     * @return the number of hosts with a report waiting in the queue
+     */
+    public int getPendingHostCount() {
+        return pending.size();
+    }
+
+    @Override
+    protected void beforeExecute(Thread t, Runnable r) {
+        // Once a task starts, later reports for its host must queue a new task. Removing under
+        // the map's lock orders this against replaceHostReport in execute(), so the task always
+        // runs with the newest report it accepted.
+        forget(r);
+        super.beforeExecute(t, r);
+    }
+
+    private void forget(Runnable r) {
+        if (r instanceof DispatchHandleHostReport) {
+            DispatchHandleHostReport task = (DispatchHandleHostReport) r;
+            if (!task.isBootReport()) {
+                pending.remove(task.getHostname(), task);
             }
         }
-        return null;
     }
 
     public long getRejectedTaskCount() {
