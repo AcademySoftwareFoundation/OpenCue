@@ -81,6 +81,18 @@ jobs:
       - name: Run tests
         run: cargo nextest run
 
+      # The frame cgroup tests that need a real kernel skip in the step above: the runner's own
+      # cgroup isn't writable. Run them again as root (as rqd runs) in a delegated scope, where a
+      # skip fails the test.
+      - name: Run rqd frame cgroup tests on a real kernel
+        run: |
+          test_bin=$(mold -run cargo test -p rqd --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "openrqd") | .executable')
+          # Fail if the filter stops matching any test
+          "$test_bin" --list real_kernel | grep -q ': test$'
+          sudo systemd-run --scope --quiet -p Delegate=yes \
+            env RQD_REQUIRE_REAL_CGROUP=1 "$test_bin" real_kernel
+
   windows:
     name: Windows
     if: inputs.windows

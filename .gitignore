@@ -49,3 +49,5 @@ sandbox/pgadmin-data/*
 plans/*
 .entire/.gitignore
 .entire/settings.json
+sandbox/db-data
+deadlock*
