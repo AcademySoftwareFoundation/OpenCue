@@ -12,7 +12,7 @@
 
 //! Per-frame cgroup v2 containment.
 //!
-//! With `runner.frame_cgroups` enabled on a Linux host with cgroup v2 and a delegated service
+//! With `runner.frame_cgroups` enabled (the default) on a Linux host with cgroup v2 and a delegated service
 //! cgroup (`Delegate=yes`), rqd lays out its service cgroup as:
 //!
 //! ```text
@@ -107,8 +107,8 @@ fn setup_from_host() -> Option<FrameCgroups> {
         }
         Err(err) => {
             warn!(
-                "runner.frame_cgroups is enabled but frame cgroups are unavailable, frames will \
-                 be tracked by session. {err}"
+                "Frame cgroups are unavailable on this host, frames will be tracked by session \
+                 (set runner.frame_cgroups to false to silence this). {err}"
             );
             None
         }

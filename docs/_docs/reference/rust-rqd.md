@@ -302,11 +302,11 @@ Behavior notes:
 
 ### Frame Cgroups (Linux)
 
-By default RQD tracks a frame's processes by session, which misses anything that leaves the session (`setsid`, double forks) and leaves behind whatever a frame doesn't clean up when its wrapper exits. With frame cgroups on, each frame runs in its own cgroup v2 cgroup, so all of its processes are accounted for and killed with it:
+Tracking a frame's processes by session misses anything that leaves the session (`setsid`, double forks) and leaves behind whatever a frame doesn't clean up when its wrapper exits. With frame cgroups, on by default on Linux, each frame runs in its own cgroup v2 cgroup, so all of its processes are accounted for and killed with it:
 
 ```yaml
 runner:
-  # Default: false
+  # Default: true on Linux, false elsewhere
   frame_cgroups: true
   # Time a killed frame gets to exit after SIGTERM before its cgroup is SIGKILLed (1s to 1h). Default: 30s
   frame_cgroup_kill_grace_period: 30s

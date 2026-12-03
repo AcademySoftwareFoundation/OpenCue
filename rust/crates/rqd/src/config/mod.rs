@@ -247,8 +247,11 @@ mod tests {
     }
 
     #[test]
-    fn frame_cgroups_are_disabled_by_default() {
-        assert!(!super::RunnerConfig::default().frame_cgroups);
+    fn frame_cgroups_are_enabled_by_default_on_linux_only() {
+        assert_eq!(
+            super::RunnerConfig::default().frame_cgroups,
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]
@@ -468,9 +471,9 @@ pub struct RunnerConfig {
     /// it starts is accounted for and killed with it, including processes that leave its
     /// session, and whatever it leaves behind is killed when its wrapper exits.
     ///
-    /// Linux only. Needs cgroup v2 and a delegated service cgroup (`Delegate=yes`, see
-    /// resources/openrqd.service). When unavailable, rqd logs a warning at startup and tracks
-    /// frames by session, as when disabled. Read at startup.
+    /// Linux only, and on by default there. Needs cgroup v2 and a delegated service cgroup
+    /// (`Delegate=yes`, see resources/openrqd.service). When unavailable, rqd logs a warning at
+    /// startup and tracks frames by session, as when disabled. Read at startup.
     pub frame_cgroups: bool,
     /// How long a frame contained in a cgroup (see `frame_cgroups`) gets to exit after the
     /// SIGTERM of a kill request before every process left in its cgroup is SIGKILLed. Frames
@@ -563,7 +566,7 @@ impl Default for RunnerConfig {
             kill_monitor_interval: Duration::from_secs(120),
             kill_monitor_timeout: Duration::from_secs(1200),
             force_kill_after_timeout: false,
-            frame_cgroups: false,
+            frame_cgroups: cfg!(target_os = "linux"),
             frame_cgroup_kill_grace_period: Duration::from_secs(30),
             docker_mounts: Vec::new(),
             docker_default_image: "ubuntu:latest".to_string(),
