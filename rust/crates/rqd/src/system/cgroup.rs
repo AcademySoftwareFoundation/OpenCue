@@ -1326,7 +1326,8 @@ mod tests {
 
         frame_cgroups.probe().expect("probe");
 
-        assert_eq!(fs::read_dir(&frame_cgroups.path).unwrap().count(), 0);
+        // A real cgroup directory also holds the kernel's interface files
+        assert!(frame_cgroups.orphans(&[]).unwrap().is_empty());
         fs::remove_dir(&frame_cgroups.path).unwrap();
     }
 
