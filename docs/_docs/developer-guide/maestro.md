@@ -243,10 +243,15 @@ conservative backfill):
   | `no fit` | idle cores exist but no single host fits it in cores, memory or gpu | accrues |
   | `held` | every fitting idle host is reserved for another layer | accrues (a reservation of its own targets a free host) |
   | `share` | the layer is at its own per-host share on every fitting host | decays |
-  | `no license` | a FRAME-limit budget is spent, or a HOST-limit seat is taken | decays |
+  | `no license` | a FRAME-limit budget is spent, or no host the layer fits, idle or busy, can give it a HOST-limit seat | decays |
   | `limit` | job, show or folder cap | decays |
 
-  A layer that placed this tick, or has no waiting frames, decays too.
+  A layer that placed this tick, or has no waiting frames, decays too. A
+  layer bound to HOST limits whose seat is held by a busy fitting host still
+  accrues (freed cores there would let it run), and when it reserves it
+  targets only hosts it can get a seat on: hosts already holding the seat, or
+  any host while seats remain. A host it already holds is not released if its
+  seat goes away; seat counts fluctuate and releasing on them would thrash.
 - **Width gate (which layers may reserve).** A reservation exists to drain a
   host for a frame that starves because **smaller competitors take freed cores
   before enough of them pile up on one host**. When cores free one at a time, a
@@ -258,7 +263,7 @@ conservative backfill):
   memPerCore    = Σ memTotal / Σ coresTotal                      over the group's hosts
   width(frame)  = max(cores, memKb / memPerCore)                  core-equivalents
   stream        = waiting-frame-weighted median width of the group's other
-                  candidates with waiting frames                  (undefined if none)
+                  candidates with waiting frames, before placement (undefined if none)
   occupant      = max(Σ busyCores, Σ busyMemKb / memPerCore) / Σ runningProcs
                   over the hosts the layer can ever fit           (undefined if no procs)
   competitor    = max(1, min of the defined ones)
@@ -271,8 +276,9 @@ conservative backfill):
   is 1 wide and does not. The **stream** is what competes for the next freed
   cores; the judged layer is left out, so a wide layer's own backlog can't
   set its competitor. The **occupants** are what runs on the fitting hosts
-  now (busy figures are taken before the tick's placements), which also
-  covers legacy-dispatched work in `managed` mode. The **floor of one
+  now, which also covers legacy-dispatched work in `managed` mode. Both are
+  taken before the tick's placements, so a stream that books every waiting
+  frame this tick still counts as a competitor. The **floor of one
   core-equivalent** means a layer needs at least `R` core-equivalents to be
   wide, so the narrow small-frame stream, which never needed a reservation
   because it runs the instant any core frees, can't flood the reservation

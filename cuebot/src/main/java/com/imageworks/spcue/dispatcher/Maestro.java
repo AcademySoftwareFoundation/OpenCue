@@ -2897,11 +2897,13 @@ public class Maestro {
         // Inputs of the reservation width gate, taken before placement changes the hosts.
         double memPerCoreKb = 0;
         List<BookableHost> occupiedHosts = Collections.emptyList();
+        List<StreamEntry> stream = Collections.emptyList();
+        takeTickWideRemainder(candidates, plannedFramesByLayer, seenLayerIds);
         if (reservationsEnabled) {
             memPerCoreKb = memPerWholeCoreKb(fullHosts);
             occupiedHosts = occupiedHosts(fullHosts);
+            stream = streamSnapshot(candidates, memPerCoreKb);
         }
-        takeTickWideRemainder(candidates, plannedFramesByLayer, seenLayerIds);
         stampDrawWeights(candidates);
         for (LayerCandidate candidate : candidates)
             candidate.showKey = subKey(candidate.showId, groupAllocId);
@@ -2979,12 +2981,14 @@ public class Maestro {
             // is bucketed by the same precedence the why-not trace uses. Last outcome wins when a
             // layer appears in several groups; a layer that books its whole backlog away drops
             // off the waitlist.
+            List<BookableHost> usableHosts =
+                    candidate.pinnedHosts != null ? candidate.pinnedHosts : fullHosts;
             String reason = null;
             if (candidate.waitingFrameCount > 0) {
                 reason = placed ? "flowing"
                         : waitlistReason(candidate,
                                 candidate.pinnedIdle != null ? candidate.pinnedIdle : hosts,
-                                folderInUse, limitUsable, limitSeatPools, limitSeats);
+                                usableHosts, folderInUse, limitUsable, limitSeatPools, limitSeats);
                 waitReasonByLayer.put(candidate.layerId, reason);
                 waitFramesByLayer.put(candidate.layerId, candidate.waitingFrameCount);
             } else if (placed) {
@@ -3010,17 +3014,21 @@ public class Maestro {
                 // gate runs only for the few layers that reach it.
                 boolean holdsResv = layerHoldsReservation(candidate.layerId);
                 double width = width(candidate, memPerCoreKb);
-                Double stream = null;
+                Double streamW = null;
                 Double occupant = null;
                 boolean wide = false;
                 if (!holdsResv && blocked && debt >= reservationBlockMs) {
-                    stream = streamWidth(candidates, candidate, memPerCoreKb);
+                    streamW = streamWidth(stream, candidate.layerId);
                     occupant = occupantWidth(candidate, occupiedHosts, memPerCoreKb);
-                    wide = wideEnough(width, stream, occupant, reservationWidthRatio);
+                    wide = wideEnough(width, streamW, occupant, reservationWidthRatio);
                 }
+                // A layer bound to HOST limits reserves only hosts it can get a seat on. A held
+                // host is never released for losing its seat: seats come and go, and releasing
+                // on them would thrash.
                 if (holdsResv || wide) {
-                    reservationReqs.add(new ReservationRequest(candidate,
-                            candidate.pinnedHosts != null ? candidate.pinnedHosts : fullHosts));
+                    reservationReqs.add(new ReservationRequest(candidate, limitSeatPools == null
+                            ? usableHosts
+                            : seatedHosts(candidate, usableHosts, limitSeatPools, limitSeats)));
                 }
                 if (logger.isDebugEnabled()) {
                     logger.debug("Maestro resv-candidate: layer=" + candidate.layerId + " coresMin="
@@ -3028,7 +3036,7 @@ public class Maestro {
                             + " capped=" + capped + " placed=" + placed + " reason=" + reason
                             + " blocked=" + blocked + " debt=" + debt + "ms threshold="
                             + reservationBlockMs + "ms wide=" + wide + " width="
-                            + String.format("%.2f", width) + " stream=" + stream + " occupant="
+                            + String.format("%.2f", width) + " stream=" + streamW + " occupant="
                             + occupant + " ratio=" + reservationWidthRatio + " holds=" + holdsResv
                             + " qualifies=" + (holdsResv || wide));
                 }
@@ -3979,6 +3987,21 @@ public class Maestro {
     }
 
     /**
+     * The hosts candidate can ever fit that can also give it a seat in each of its HOST limits (see
+     * {@link #limitSeatsAllow}): those already holding the seat, or any host while seats remain.
+     */
+    static List<BookableHost> seatedHosts(LayerCandidate candidate, List<BookableHost> hosts,
+            List<LimitBudget> limitSeatPools, Map<String, Set<String>> limitSeats) {
+        List<BookableHost> seated = new ArrayList<>();
+        for (BookableHost host : hosts) {
+            if (hostCanEverFit(candidate, host)
+                    && limitSeatsAllow(limitSeatPools, limitSeats, host))
+                seated.add(host);
+        }
+        return seated;
+    }
+
+    /**
      * The waitlist bucket for an unplaced candidate that still has waiting frames, by the same
      * precedence as the why-not trace: a job / show / folder cap is {@code limit}; an exhausted
      * FRAME-limit budget is {@code no license}; a fitting host reserved for someone else is
@@ -3986,17 +4009,25 @@ public class Maestro {
      * {@code share}. The remaining fit failures split in two: {@code capacity} when the group's
      * idle cores together cannot cover even one frame (the farm is simply full, nothing is wrong),
      * and {@code no fit} when idle cores exist but none fits (slivers too small for a wide frame,
-     * or memory / gpu short): the shape mismatch worth investigating.
+     * or memory / gpu short): the shape mismatch worth investigating. A layer bound to HOST limits
+     * is {@code no license} when none of the hosts it can ever fit, busy ones included, can give it
+     * a seat: freed cores could never help it.
+     *
+     * {@code hosts} are the idle hosts it could place on this tick; {@code fullHosts} every host it
+     * may use, idle or busy.
      */
-    String waitlistReason(LayerCandidate candidate, List<BookableHost> hosts, int folderInUse,
-            int limitUsable, List<LimitBudget> limitSeatPools,
-            Map<String, Set<String>> limitSeats) {
+    String waitlistReason(LayerCandidate candidate, List<BookableHost> hosts,
+            List<BookableHost> fullHosts, int folderInUse, int limitUsable,
+            List<LimitBudget> limitSeatPools, Map<String, Set<String>> limitSeats) {
         if (candidate.jobCoresInUse + candidate.layerCoresMin > candidate.jobMaxCores
                 || candidate.showCoresInUse + candidate.layerCoresMin > candidate.showBurstCores
                 || (candidate.folderMax >= 0
                         && folderInUse + candidate.layerCoresMin > candidate.folderMax))
             return "limit";
         if (limitUsable <= 0)
+            return "no license";
+        if (limitSeatPools != null
+                && seatedHosts(candidate, fullHosts, limitSeatPools, limitSeats).isEmpty())
             return "no license";
         String fit = classifyFragmentation(candidate, hosts);
         if ("fit".equals(fit))
@@ -4098,31 +4129,57 @@ public class Maestro {
         return Math.max(cores, mem) / procs;
     }
 
+    /** One waiting layer of a group's stream, as it stood before the tick's placements. */
+    static final class StreamEntry {
+        final String layerId;
+        final double width;
+        final int waiting;
+
+        StreamEntry(String layerId, double width, int waiting) {
+            this.layerId = layerId;
+            this.width = width;
+            this.waiting = waiting;
+        }
+    }
+
     /**
-     * The waiting-frame-weighted median width, in core-equivalents, of the group's other candidates
-     * with waiting frames: the stream that competes with self for freed cores. Self is left out so
-     * its own backlog cannot set its competitor. Null when no other candidate waits.
+     * The group's candidates with waiting frames, as {@link StreamEntry}s sorted by width, taken
+     * before placement so frames booked this tick still count as competitors.
      */
-    static Double streamWidth(List<LayerCandidate> candidates, LayerCandidate self,
-            double memPerCoreKb) {
-        List<double[]> stream = new ArrayList<>();
+    static List<StreamEntry> streamSnapshot(List<LayerCandidate> candidates, double memPerCoreKb) {
+        List<StreamEntry> stream = new ArrayList<>();
+        for (LayerCandidate candidate : candidates) {
+            if (candidate.waitingFrameCount > 0)
+                stream.add(new StreamEntry(candidate.layerId, width(candidate, memPerCoreKb),
+                        candidate.waitingFrameCount));
+        }
+        stream.sort(Comparator.comparingDouble(entry -> entry.width));
+        return stream;
+    }
+
+    /**
+     * The waiting-frame-weighted median width, in core-equivalents, of the stream (see
+     * {@link #streamSnapshot}) without the layer being judged: what competes with it for freed
+     * cores. The judged layer is left out so its own backlog cannot set its competitor. Null when
+     * no other layer waits.
+     */
+    static Double streamWidth(List<StreamEntry> stream, String selfLayerId) {
         long total = 0;
-        for (LayerCandidate other : candidates) {
-            if (other.waitingFrameCount <= 0 || other.layerId.equals(self.layerId))
-                continue;
-            stream.add(new double[] {width(other, memPerCoreKb), other.waitingFrameCount});
-            total += other.waitingFrameCount;
+        for (StreamEntry entry : stream) {
+            if (!entry.layerId.equals(selfLayerId))
+                total += entry.waiting;
         }
-        if (stream.isEmpty())
+        if (total == 0)
             return null;
-        stream.sort((left, right) -> Double.compare(left[0], right[0]));
         long seen = 0;
-        for (double[] entry : stream) {
-            seen += (long) entry[1];
+        for (StreamEntry entry : stream) {
+            if (entry.layerId.equals(selfLayerId))
+                continue;
+            seen += entry.waiting;
             if (2 * seen >= total)
-                return entry[0];
+                return entry.width;
         }
-        return stream.get(stream.size() - 1)[0];
+        return null;
     }
 
     /**
