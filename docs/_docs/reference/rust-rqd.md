@@ -217,7 +217,7 @@ cargo build --release --features containerized_frames
    sudo systemctl start openrqd
    ```
 
-   Use the unit file shipped in `rust/crates/rqd/resources/openrqd.service`, or make sure your own sets `KillMode=process` — see [Frame Recovery Across Restarts](#frame-recovery-across-restarts).
+   Use the unit file shipped in `rust/crates/rqd/resources/openrqd.service`, or make sure your own sets `KillMode=process` — see [Frame Recovery Across Restarts](#frame-recovery-across-restarts) — and, for [frame cgroups](#frame-cgroups-linux), `Delegate=yes`.
 
 ### Docker Support (Experimental)
 
@@ -296,7 +296,7 @@ runner:
   frame_recovery_enabled: false
 ```
 
-With it off, frames run their command directly — no wrapper, no exit file — exactly as RQD behaved before recovery existed. Snapshots are still written and still re-attached, so a frame is never silently lost; it is simply reported as terminated (exit `1` / `SIGTERM`) instead of with its real exit status.
+With it off, frames run their command directly — no wrapper, no exit file — exactly as RQD behaved before recovery existed. No snapshot is written either, so frames launched with recovery off are not re-attached after a restart: a restarted RQD doesn't know about them.
 
 Behavior notes:
 
@@ -304,6 +304,41 @@ Behavior notes:
 - **Disable explicitly**: the default is `true`, so commenting the key out re-enables recovery at the next reload — set it to `false` rather than removing the line.
 - **Windows**: the exit-file harness is disabled, so recovery is not available there.
 - **Containerized frames**: recovery is not supported for frames run in Docker.
+
+### Frame Cgroups (Linux)
+
+Tracking a frame's processes by session misses anything that leaves the session (`setsid`, double forks) and leaves behind whatever a frame doesn't clean up when its wrapper exits. With frame cgroups, on by default on Linux, each frame runs in its own cgroup v2 cgroup, so all of its processes are accounted for and killed with it:
+
+```yaml
+runner:
+  # Default: true on Linux, false elsewhere
+  frame_cgroups: true
+  # Time a killed frame gets to exit after SIGTERM before its cgroup is SIGKILLed (1s to 1h). Default: 30s
+  frame_cgroup_kill_grace_period: 30s
+```
+
+The feature needs cgroup v2 and the unit's cgroup delegated to RQD. The shipped unit file sets:
+
+```ini
+[Service]
+KillMode=process
+Delegate=yes
+```
+
+At startup RQD creates `<unit cgroup>/frames`. It enables no controllers and sets no limits, so frame cgroups are used for containment only. Each frame launch then joins a cgroup of its own, `frames/<launch_id>`, before its command starts. The launch id is new on every launch, so a frame killed and retried on the same host gets a fresh cgroup, and the kill of the earlier run can't reach the retry. RQD then probes the setup by running `true` in a frame cgroup of its own. When the host can't contain frames (no cgroup v2, the `frames` cgroup can't be created, or the probe fails), RQD logs a warning once at startup and tracks frames by session. Past the probe, a frame that fails to join its cgroup fails to launch.
+
+`Delegate=yes` is required and RQD does not verify it: running as root, RQD can create its `frames` cgroup with or without delegation. Without it, systemd still owns the unit's subtree and may move or kill frame processes on unit changes. If you deploy your own unit file, carry the setting over.
+
+Behavior notes:
+
+- **Kill requests**: every process in the frame's cgroup gets `SIGTERM`, so the wrapper's traps still run, and whatever is left after `frame_cgroup_kill_grace_period` is `SIGKILL`ed. `kill_monitor_timeout`/`force_kill_after_timeout` only apply to frames without a cgroup.
+- **Frame completion**: when a frame's wrapper exits, anything left in its cgroup is killed and the cgroup removed. For a killed frame, leftovers first get the rest of `frame_cgroup_kill_grace_period` to exit. The frame log records `Reaped N leftover processes`. If the cgroup still has processes 5 seconds after being killed (e.g. stuck in the kernel), the frame is finished anyway and RQD keeps retrying the kill and removal on every monitor tick.
+- **Restarts**: recovered frames that are still running are re-attached to their cgroups, found from the frame process's `/proc/<pid>/cgroup`. At startup any frame cgroup not claimed by a recovered frame is killed and removed in the background, without delaying the gRPC server: RQD can't account for the cores of a frame it has no snapshot of. **Restarting RQD therefore kills every contained frame that has no snapshot**, which includes all frames launched while `frame_recovery_enabled` was off, and all running frames when `snapshots_path` was changed across the restart. When a snapshot exists but can't be trusted, the sweep is skipped so live frames aren't mistaken for orphans: the snapshot directory or a snapshot can't be read (an unreadable snapshot is kept for the next startup), a snapshot is invalid (it is removed), or a recovered frame's cgroup can't be determined (that frame is then tracked by session).
+- **Mixed hosts**: frames launched without a cgroup (feature off, or recovered from before it was enabled) keep being tracked by session.
+- **Turning it off**: restarting RQD with `frame_cgroups` off while contained frames are running recovers them tracked by session, as before the feature. Their processes that left the wrapper's session or process group are no longer accounted for or killed with the frame, and their cgroups are left in place rather than reaped. Drain the host, or restart when no frames are running, before turning it off.
+- **Containerized frames**: frames run in Docker (`run_on_docker`) are not contained in a cgroup and keep being tracked as today.
+- **Reported memory** still comes from per-process `/proc` data, as without cgroups.
+- **No controllers**: enabling a controller such as `memory` below the unit cgroup would make the kernel refuse new processes in the unit cgroup itself, and systemd older than 254 (e.g. RHEL/Rocky 9) starts a restarted RQD there. Per-frame accounting and limits therefore need the frame cgroups to live outside RQD's unit, which is future work.
 
 ### Log-Based Exit-Status Rules
 

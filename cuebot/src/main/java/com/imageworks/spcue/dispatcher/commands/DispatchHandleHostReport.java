@@ -26,8 +26,8 @@ import com.imageworks.spcue.grpc.report.HostReport;
  */
 public class DispatchHandleHostReport extends KeyRunnable {
 
-    private HostReport hostReport;
-    private boolean isBootReport;
+    private volatile HostReport hostReport;
+    private final boolean isBootReport;
     private HostReportHandler hostReportHandler;
     public volatile int reportTime = (int) (System.currentTimeMillis() / 1000);
 
@@ -62,5 +62,23 @@ public class DispatchHandleHostReport extends KeyRunnable {
 
     public HostReport getHostReport() {
         return hostReport;
+    }
+
+    /**
+     * Replaces the report this task will handle with a newer one from the same host. Only valid
+     * before the task starts running.
+     *
+     * @param newer the newer report
+     */
+    public void replaceHostReport(HostReport newer) {
+        this.hostReport = newer;
+    }
+
+    public String getHostname() {
+        return hostReport.getHost().getName();
+    }
+
+    public boolean isBootReport() {
+        return isBootReport;
     }
 }

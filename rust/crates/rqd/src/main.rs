@@ -19,6 +19,8 @@ use tracing_rolling_file::{RollingConditionBase, RollingFileAppenderBase};
 
 #[cfg(unix)]
 use crate::frame::manager;
+#[cfg(target_os = "linux")]
+use crate::system::cgroup;
 use crate::{
     config::CONFIG,
     system::{capabilities, machine},
@@ -78,6 +80,11 @@ async fn async_main() -> miette::Result<()> {
     // instead of letting every frame fail later with an opaque error.
     capabilities::preflight(&CONFIG.runner)?;
 
+    // Lay out the service cgroup before the machine monitor starts and any frame is launched or
+    // recovered.
+    #[cfg(target_os = "linux")]
+    cgroup::init(CONFIG.runner.frame_cgroups);
+
     // Start a channel for communitating when machine_monitor fully started
     let (tx, rx) = oneshot::channel::<()>();
 
@@ -98,9 +105,41 @@ async fn async_main() -> miette::Result<()> {
     // systemd kills every process in the unit's cgroup on stop/restart — including
     // the frames — regardless of their session or process group.
     #[cfg(unix)]
-    if let Err(err) = manager::instance().await?.recover_snapshots().await {
-        warn!("Failed to recover frames from snapshot: {}", err);
-    };
+    let recovery = manager::instance().await?.recover_snapshots().await;
+    #[cfg(unix)]
+    match &recovery {
+        Ok(recovery) if !recovery.errors.is_empty() => warn!(
+            "Failed to fully recover frames from snapshot: {}",
+            recovery.errors.join("\n")
+        ),
+        Ok(_) => {}
+        Err(err) => warn!("Failed to recover frames from snapshot: {}", err),
+    }
+
+    // Any frame cgroup not claimed by a recovered frame holds processes of a frame rqd lost
+    // track of and can't account the cores of, so it is reaped. That includes frames launched
+    // with frame recovery off, which have no snapshot. The sweep is withheld whenever a snapshot
+    // exists but can't be trusted to tell which cgroups are claimed. The orphans are listed
+    // before the servant starts, so no new launch can be among them, and reaped in the
+    // background so they don't hold back the servant.
+    #[cfg(target_os = "linux")]
+    if let Some(frame_cgroups) = cgroup::frame_cgroups() {
+        match &recovery {
+            // A live frame's cgroup may be missing from the claimed launches
+            Ok(recovery) if recovery.incomplete => warn!(
+                "Skipping the orphan frame cgroup sweep, a snapshot couldn't be read or was invalid, \
+                 or the cgroup of a recovered frame couldn't be determined"
+            ),
+            Ok(recovery) => match frame_cgroups.orphans(&recovery.claimed_launches) {
+                Ok(orphans) => {
+                    tokio::spawn(frame_cgroups.reap_orphans(orphans));
+                }
+                Err(err) => warn!("Failed to look for orphan frame cgroups. {err}"),
+            },
+            // Without the snapshots every frame cgroup would look orphaned, live frames included
+            Err(_) => warn!("Skipping the orphan frame cgroup sweep, snapshots couldn't be read"),
+        }
+    }
 
     // Initialize rqd grpc servant
     let machine_manager = machine::instance().await?;

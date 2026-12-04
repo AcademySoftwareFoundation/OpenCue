@@ -15,11 +15,11 @@ use std::cmp;
 #[cfg(unix)]
 use std::os::fd::IntoRawFd;
 #[cfg(unix)]
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 use std::{
     collections::HashMap,
     env,
@@ -27,7 +27,7 @@ use std::{
     path::Path,
     process::ExitStatus,
     sync::atomic::{AtomicBool, Ordering},
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 use tokio::time::{self, Duration};
 
@@ -39,10 +39,12 @@ use tokio::io::AsyncReadExt;
 use tokio::{io::AsyncBufReadExt, task::JoinHandle};
 use tracing::{error, info, trace, warn};
 
+#[cfg(unix)]
+use crate::system::cgroup;
 use crate::system::OOM_REASON_MSG;
 use crate::{
     frame::frame_cmd::FrameCmdBuilder,
-    system::manager::{HostMemSnapshot, PeerMem, ProcessStats},
+    system::manager::{FrameLaunch, HostMemSnapshot, PeerMem, ProcessStats},
 };
 
 use serde::{Deserialize, Serialize};
@@ -131,12 +133,88 @@ async fn read_last_lines(path: &str, max_lines: usize) -> Result<Vec<String>> {
     Ok(collected[begin..].to_vec())
 }
 
+/// Switches the calling process to `uid`/`gid` the way `Command::uid`/`gid` do: set the gid,
+/// drop the supplementary groups (tolerating `EPERM`), then set the uid.
+///
+/// Safe to call from a `pre_exec` closure: it only issues async-signal-safe syscalls and doesn't
+/// allocate.
+#[cfg(unix)]
+fn become_user(uid: u32, gid: u32) -> std::io::Result<()> {
+    use std::io::Error;
+
+    if unsafe { libc::setgid(gid) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    if unsafe { libc::setgroups(0, std::ptr::null()) } != 0 {
+        let err = Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EPERM) {
+            return Err(err);
+        }
+    }
+    if unsafe { libc::setuid(uid) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// What the child process of a contained launch does before exec: lead a session of its own,
+/// join the frame's cgroup through `procs_fd` (see [`cgroup::join`]) while still privileged,
+/// switch to `user` (uid, gid) when given, and only then move to `working_dir`.
+///
+/// Safe to call from a `pre_exec` closure: it only issues async-signal-safe syscalls and doesn't
+/// allocate.
+#[cfg(unix)]
+fn enter_contained_frame(
+    procs_fd: RawFd,
+    user: Option<(u32, u32)>,
+    working_dir: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    unsafe { libc::setsid() };
+    cgroup::join(procs_fd)?;
+    if let Some((uid, gid)) = user {
+        become_user(uid, gid)?;
+    }
+    if unsafe { libc::chdir(working_dir.as_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Appended to a snapshot's path while it is being written. A file left with this suffix is a
+/// snapshot whose write was interrupted.
+pub(super) const PARTIAL_SNAPSHOT_SUFFIX: &str = ".tmp";
+
+/// Why [`RunningFrame::from_snapshot`] couldn't load a snapshot.
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotError {
+    /// The file couldn't be read. Its frame may still be running.
+    #[error("Failed to read frame snapshot. {0}")]
+    Read(std::io::Error),
+    /// The file was read but doesn't hold a usable frame.
+    #[error("{0}")]
+    Invalid(miette::Report),
+}
+
 /// Wrapper around protobuf message RunningFrameInfo
 #[derive(Serialize, Deserialize)]
 pub struct RunningFrame {
     pub request: RunFrame,
     pub job_id: Uuid,
     pub frame_id: Uuid,
+    /// Identifies this launch of the frame: a retry of the frame on this host gets a new one.
+    /// Names the frame's cgroup, so whatever tracks this launch (stats, kill monitor) never
+    /// reaches a retry. Not persisted, recovery reads it back from the frame process's cgroup.
+    #[serde(skip)]
+    pub launch_id: Uuid,
+    /// Set once this launch joined its cgroup (see [`Self::launch`]). Not persisted, recovery
+    /// sets it when it finds the frame process in a frame cgroup.
+    #[serde(skip)]
+    contained: AtomicBool,
+    /// Set by recovery when the frame process is alive but whether it runs in a frame cgroup
+    /// couldn't be told. The frame is then tracked by session, and its cgroup, if any, is
+    /// unclaimed: the orphan sweep must not run (see `Recovery::incomplete`).
+    #[serde(skip)]
+    pub(super) cgroup_unresolved: bool,
     pub layer_id: Uuid,
     frame_stats: RwLock<ProcessStats>,
     pub log_path: String,
@@ -175,6 +253,15 @@ pub struct RunningFrame {
     #[serde(skip_serializing)]
     #[serde(skip_deserializing)]
     latest_host_mem_snapshot: RwLock<Option<Arc<HostMemSnapshot>>>,
+    /// When a kill of this launch was first requested. Processes left in the frame's cgroup
+    /// when the wrapper exits get the rest of the kill grace period before being reaped.
+    #[serde(skip)]
+    kill_requested_at: OnceLock<Instant>,
+    /// Set by the run task once it has seen the frame process exit. From then on the run task
+    /// owns the frame's completion (log drain, cgroup reap, exit status), so the frame is never
+    /// finished as dangling in the meantime.
+    #[serde(skip)]
+    exit_observed: AtomicBool,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -293,6 +380,9 @@ impl RunningFrame {
             request,
             job_id,
             frame_id,
+            launch_id: Uuid::new_v4(),
+            contained: AtomicBool::new(false),
+            cgroup_unresolved: false,
             layer_id,
             frame_stats: RwLock::new(ProcessStats::default()),
             log_path,
@@ -314,6 +404,8 @@ impl RunningFrame {
             stats_frozen: AtomicBool::new(false),
             recovery_armed: AtomicBool::new(false),
             latest_host_mem_snapshot: RwLock::new(None),
+            kill_requested_at: OnceLock::new(),
+            exit_observed: AtomicBool::new(false),
         }
     }
 
@@ -733,6 +825,11 @@ impl RunningFrame {
         } else {
             self.run_inner(Arc::clone(&logger)).await
         };
+        // The wrapper has exited, whatever it left behind in the frame's cgroup goes with it
+        #[cfg(unix)]
+        if let Some(leftover) = self.reap_cgroup().await {
+            logger.writeln(&format!("Reaped {leftover} leftover processes"));
+        }
         let was_spawned = match output {
             Ok((exit_code, exit_signal)) => {
                 // Reclassify known failures (e.g. license shortages) before persisting the
@@ -824,11 +921,6 @@ impl RunningFrame {
 
         unsafe {
             cmd.envs(&self.env_vars)
-                .current_dir(&self.config.temp_path)
-                .pre_exec(|| {
-                    libc::setsid();
-                    Ok(())
-                })
                 // An spawn job should be able to run independent of rqd.
                 // If this process dies, the process continues to write to its assigned file
                 // descriptor.
@@ -836,16 +928,45 @@ impl RunningFrame {
                 .stderr(Stdio::from_raw_fd(raw_stderr));
         }
 
-        if self.config.run_as_user {
-            cmd.uid(self.uid);
-            cmd.gid(self.gid);
+        // Prepared before the fork: a pre_exec closure must not allocate
+        let working_dir = std::ffi::CString::new(self.config.temp_path.as_bytes())
+            .map_err(|err| miette!("Invalid temp_path {}: {err}", self.config.temp_path))?;
+        let cgroup_procs = self.open_cgroup_for_launch()?;
+        match &cgroup_procs {
+            None => {
+                cmd.current_dir(&self.config.temp_path);
+                unsafe {
+                    cmd.pre_exec(|| {
+                        libc::setsid();
+                        Ok(())
+                    });
+                }
+                if self.config.run_as_user {
+                    cmd.uid(self.uid);
+                    cmd.gid(self.gid);
+                }
+            }
+            Some(procs) => {
+                // The child joins the frame's cgroup before exec, so no process of the frame
+                // ever runs outside it. std applies `uid`/`gid` and `current_dir` before
+                // running pre_exec closures, so both are done in the closure instead: the user
+                // switch after joining while still privileged, and the chdir as the frame's
+                // user, as for a frame without a cgroup.
+                let procs_fd = procs.as_raw_fd();
+                let user = self.config.run_as_user.then_some((self.uid, self.gid));
+                unsafe {
+                    cmd.pre_exec(move || enter_contained_frame(procs_fd, user, &working_dir));
+                }
+            }
         }
 
         trace!("Running {}: {}", self.entrypoint_file_path, cmd_str);
         logger.writeln(format!("Running {}:", self.entrypoint_file_path).as_str());
 
         // Launch frame process
-        let mut child = cmd.spawn().into_diagnostic().map_err(|e| {
+        let spawned = cmd.spawn();
+        drop(cgroup_procs);
+        let mut child = spawned.into_diagnostic().map_err(|e| {
             miette!(
                 "Failed to spawn process for command '{}': {}",
                 self.request.command,
@@ -884,6 +1005,7 @@ impl RunningFrame {
         let (log_pipe_handle, sender) = self.spawn_logger(logger, false).await;
 
         let output = child.wait().await;
+        self.exit_observed.store(true, Ordering::SeqCst);
         // Send a signal to the logger thread
         if sender.send(()).await.is_err() {
             warn!("Failed to notify log thread");
@@ -925,6 +1047,78 @@ impl RunningFrame {
             exit_code = 1;
         }
         (exit_code, exit_signal)
+    }
+
+    /// Creates the frame's cgroup, when frame cgroups are enabled, and opens it for the frame
+    /// process to join (see [`cgroup::join`]). The launch counts as contained from then on.
+    ///
+    /// When that fails the frame runs without a cgroup, tracked by session. Fails only when a
+    /// cgroup may be left behind, which would have rqd look for the frame's processes there.
+    #[cfg(unix)]
+    fn open_cgroup_for_launch(&self) -> Result<Option<std::fs::File>> {
+        let Some(frame_cgroups) = cgroup::frame_cgroups() else {
+            return Ok(None);
+        };
+        match frame_cgroups
+            .create(&self.launch_id)
+            .and_then(|frame_cgroup| frame_cgroup.open_procs())
+        {
+            Ok(procs) => {
+                self.contained.store(true, Ordering::SeqCst);
+                Ok(Some(procs))
+            }
+            Err(err) => {
+                let leftover = frame_cgroups.open(&self.launch_id).map_err(|open_err| {
+                    miette!("Failed to set up the cgroup of {self}: {err}. {open_err}")
+                })?;
+                if let Some(frame_cgroup) = leftover {
+                    frame_cgroup.remove().map_err(|remove_err| {
+                        miette!("Failed to set up the cgroup of {self}: {err}. {remove_err}")
+                    })?;
+                }
+                warn!("Failed to set up the cgroup of {self}, tracking it by session. {err}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Kills whatever is left in the frame's cgroup, when it has one, and removes the cgroup.
+    /// Returns the number of processes killed, when there were any and they could be counted.
+    ///
+    /// When the frame was killed, what is left first gets until the end of the kill grace
+    /// period ([`RunnerConfig::frame_cgroup_kill_grace`]) to exit on its own.
+    #[cfg(unix)]
+    async fn reap_cgroup(&self) -> Option<usize> {
+        let frame_cgroups = cgroup::frame_cgroups()?;
+        let frame_cgroup = match frame_cgroups.open(&self.launch_id) {
+            Ok(frame_cgroup) => frame_cgroup?,
+            Err(err) => {
+                warn!("Failed to reap the cgroup of {self}. {err}");
+                return None;
+            }
+        };
+        let kill_deadline = self
+            .kill_requested_at
+            .get()
+            .map(|requested| *requested + self.config.frame_cgroup_kill_grace());
+        if let Some(deadline) = kill_deadline {
+            frame_cgroup.wait_empty(deadline).await;
+        }
+        match frame_cgroups.reap(frame_cgroup).await {
+            Ok(Some(0)) => None,
+            Ok(Some(leftover)) => {
+                info!("Frame {self}: reaped {leftover} leftover processes");
+                Some(leftover)
+            }
+            Ok(None) => {
+                info!("Frame {self}: reaped an uncounted number of leftover processes");
+                None
+            }
+            Err(err) => {
+                warn!("Failed to reap the cgroup of {self}, it will be retried. {err}");
+                None
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -1002,6 +1196,7 @@ impl RunningFrame {
         let (log_pipe_handle, sender) = self.spawn_logger(logger, false).await;
 
         let output = child.wait().await;
+        self.exit_observed.store(true, Ordering::SeqCst);
         if sender.send(()).await.is_err() {
             warn!("Failed to notify log thread");
         }
@@ -1097,6 +1292,7 @@ impl RunningFrame {
 
         info!("Frame {self} recovered with pid {pid}");
         self.wait().await?;
+        self.exit_observed.store(true, Ordering::SeqCst);
 
         // Send a signal to the logger thread
         if logger_signal.send(()).await.is_err() {
@@ -1132,6 +1328,14 @@ impl RunningFrame {
     /// and its snapshot was written successfully (or it was itself recovered from one).
     pub(crate) fn is_recovery_armed(&self) -> bool {
         self.recovery_armed.load(Ordering::SeqCst)
+    }
+
+    /// This launch of the frame, as the system tracks its processes.
+    pub fn launch(&self) -> FrameLaunch {
+        FrameLaunch {
+            id: self.launch_id,
+            contained: self.contained.load(Ordering::SeqCst),
+        }
     }
 
     pub(crate) fn pid(&self) -> Option<u32> {
@@ -1277,6 +1481,12 @@ impl RunningFrame {
         }
     }
 
+    /// Whether the process the frame spawned is still alive (see `process_matches`).
+    pub(crate) fn is_process_alive(&self) -> bool {
+        self.pid()
+            .is_some_and(|pid| Self::process_matches(pid, self.recorded_proc_start_epoch()))
+    }
+
     /// Retrieves the process ID (PID) that should be killed when terminating this frame
     ///
     /// # Returns
@@ -1300,6 +1510,7 @@ impl RunningFrame {
             FrameState::Created(_) => Err(miette!("Frame has been created but hasn't started yet")),
             FrameState::Running(ref mut running_state) => {
                 running_state.kill_reason = Some(reason.to_owned());
+                self.kill_requested_at.get_or_init(Instant::now);
                 Ok(running_state.pid)
             }
             FrameState::Finished(ref finished_state) => {
@@ -1486,15 +1697,23 @@ impl RunningFrame {
     /// Save a snapshot of the frame into disk to enable recovering its status in case
     /// rqd restarts.
     ///
+    /// The snapshot is written to a temp file next to it (see [`PARTIAL_SNAPSHOT_SUFFIX`]) and
+    /// renamed into place, so a snapshot file is never partially written.
     pub(super) async fn create_snapshot(&self) -> Result<()> {
         let snapshot_path = self.snapshot_path()?;
         let serialized_data = bincode::serialize(self)
             .into_diagnostic()
             .map_err(|e| miette!("Failed to serialize frame snapshot: {}", e))?;
-        tokio::fs::write(snapshot_path, serialized_data)
-            .await
-            .into_diagnostic()
-            .map_err(|e| miette!("Failed to write frame snapshot: {}", e))?;
+        let partial_path = format!("{snapshot_path}{PARTIAL_SNAPSHOT_SUFFIX}");
+        let written = async {
+            tokio::fs::write(&partial_path, serialized_data).await?;
+            tokio::fs::rename(&partial_path, &snapshot_path).await
+        }
+        .await;
+        if let Err(err) = written {
+            let _ = tokio::fs::remove_file(&partial_path).await;
+            return Err(miette!("Failed to write frame snapshot: {}", err));
+        }
         Ok(())
     }
 
@@ -1515,28 +1734,32 @@ impl RunningFrame {
     /// Returns a `Result` containing the deserialized `RunningFrame` if successful
     ///
     /// # Errors
-    /// Returns an error if:
-    /// - The snapshot file cannot be opened or read
-    /// - The snapshot data cannot be deserialized
-    /// - The snapshot doesn't contain a valid PID
+    /// - [`SnapshotError::Read`] if the snapshot file cannot be read
+    /// - [`SnapshotError::Invalid`] if the snapshot data cannot be deserialized or doesn't
+    ///   contain a valid PID
     ///
     /// # Details
     /// This function loads a previously saved frame state from a snapshot file and updates it
     /// with the provided configuration. The frame is returned for recovery in all of these
     /// scenarios, so a frame's outcome is never silently lost across an RQD restart:
     /// - The frame process is still running (verified by pid **and** recorded process start
-    ///   time, so a pid recycled by the OS is not mistaken for the frame).
+    ///   time, so a pid recycled by the OS is not mistaken for the frame). When it can't be told
+    ///   whether the process runs in a frame cgroup, the frame is tracked by session and flagged
+    ///   as `cgroup_unresolved`.
     /// - The process finished while RQD was down but left its exit status in the exit file;
     ///   recovery reports the real exit status to Cuebot.
     /// - The process is gone without a trace; recovery reports a failure (exit 1/SIGTERM)
     ///   so Cuebot can immediately reschedule the frame instead of waiting for a stuck-frame
     ///   timeout.
-    pub async fn from_snapshot(path: &str, config: RunnerConfig) -> Result<Self> {
-        let buff = tokio::fs::read(path).await.into_diagnostic()?;
+    pub async fn from_snapshot(
+        path: &str,
+        config: RunnerConfig,
+    ) -> std::result::Result<Self, SnapshotError> {
+        let buff = tokio::fs::read(path).await.map_err(SnapshotError::Read)?;
 
-        let mut frame: RunningFrame = bincode::deserialize(&buff)
-            .into_diagnostic()
-            .map_err(|e| miette!("Failed to deserialize frame snapshot: {}", e))?;
+        let mut frame: RunningFrame = bincode::deserialize(&buff).map_err(|e| {
+            SnapshotError::Invalid(miette!("Failed to deserialize frame snapshot: {}", e))
+        })?;
 
         // Replace snapshot config with the new config:
         frame.config = config;
@@ -1544,13 +1767,32 @@ impl RunningFrame {
         frame.stats_frozen = AtomicBool::new(false);
         // Initialize host mem snapshot (skipped during deserialization)
         frame.latest_host_mem_snapshot = RwLock::new(None);
+        // A launch id of its own until the frame's cgroup, if any, is found
+        frame.launch_id = Uuid::new_v4();
 
-        let pid = frame
-            .pid()
-            .ok_or(miette!("Invalid snapshot. Pid not present. {}", frame))?;
+        let pid = frame.pid().ok_or_else(|| {
+            SnapshotError::Invalid(miette!("Invalid snapshot. Pid not present. {}", frame))
+        })?;
 
         if Self::process_matches(pid, frame.recorded_proc_start_epoch()) {
             info!("Snapshot {}: process {} is still running", frame, pid);
+            // Pick the frame's cgroup back up. Without one the frame is tracked by session.
+            #[cfg(unix)]
+            match cgroup::frame_cgroups().map(|frame_cgroups| frame_cgroups.launch_of(pid)) {
+                Some(Ok(Some(launch_id))) => {
+                    frame.launch_id = launch_id;
+                    frame.contained = AtomicBool::new(true);
+                }
+                Some(Ok(None)) | None => {}
+                Some(Err(err)) => {
+                    warn!(
+                        "Snapshot {}: couldn't tell whether process {} runs in a frame cgroup, \
+                         tracking it by session. {}",
+                        frame, pid, err
+                    );
+                    frame.cgroup_unresolved = true;
+                }
+            }
         } else if Path::new(&frame.exit_file_path).exists() {
             info!(
                 "Snapshot {}: process {} finished while RQD was down, recovering its exit \
@@ -1775,7 +2017,13 @@ Render Frame Completed
         *lock = None
     }
 
+    /// Whether the frame has been dangling (its process not found) for longer than the
+    /// dangling grace period. Never true once the run task has seen the frame process exit, as
+    /// it then finishes the frame itself with its real exit status.
     pub fn is_dangling_expired(&self) -> bool {
+        if self.exit_observed.load(Ordering::SeqCst) {
+            return false;
+        }
         let last_occurrence = *self
             .dangling_state_registed_at
             .read()
@@ -1929,14 +2177,18 @@ Render Frame Completed
 mod tests {
     use opencue_proto::rqd::{run_frame::UidOptional, RunFrame};
     use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
     use uuid::Uuid;
 
     use crate::config::{compile_exit_status_rules, Config, LogExitStatusRule, RunnerConfig};
     use crate::frame::logging::FrameLoggerT;
     use crate::frame::logging::TestLogger;
 
-    use super::{match_exit_status_rules, read_last_lines, RunningFrame, LOG_SCAN_MAX_BYTES};
+    use super::{
+        match_exit_status_rules, read_last_lines, RunningFrame, SnapshotError, LOG_SCAN_MAX_BYTES,
+    };
 
     fn create_running_frame(
         command: &str,
@@ -2014,6 +2266,23 @@ mod tests {
         )
     }
 
+    #[test]
+    fn each_launch_of_a_frame_has_its_own_launch_id() {
+        let first_run = create_running_frame("true", 1, 1, HashMap::new());
+        let retry = RunningFrame::init(
+            first_run.request.clone(),
+            1,
+            first_run.config.clone(),
+            None,
+            None,
+            "localhost".to_string(),
+            1,
+        );
+
+        assert_eq!(first_run.frame_id, retry.frame_id);
+        assert_ne!(first_run.launch_id, retry.launch_id);
+    }
+
     /// Builds a frame whose runner config has a single license-error rule (exit status 330) and
     /// writes `log_contents` to a unique log file, ready for a scan. The frame's `log_path` is
     /// repointed at that file so parallel tests never collide on the derived path.
@@ -2080,6 +2349,102 @@ mod tests {
             match_exit_status_rules("also valid", &compiled),
             Some(("GOOD".to_string(), 1))
         );
+    }
+
+    #[tokio::test]
+    async fn from_snapshot_tells_unreadable_from_invalid_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let unreadable = dir.path().to_string_lossy().to_string();
+        let result = RunningFrame::from_snapshot(&unreadable, RunnerConfig::default()).await;
+        assert!(matches!(result, Err(SnapshotError::Read(_))));
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        use std::io::Write;
+        file.write_all(b"not a snapshot").unwrap();
+        let garbage = file.path().to_string_lossy().to_string();
+        let result = RunningFrame::from_snapshot(&garbage, RunnerConfig::default()).await;
+        assert!(matches!(result, Err(SnapshotError::Invalid(_))));
+    }
+
+    fn file_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn contained_frame_child_joins_its_cgroup_then_changes_dir() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let working_dir = dir.path().canonicalize().unwrap();
+        let procs_path = dir.path().join("cgroup.procs");
+        std::fs::write(&procs_path, "").unwrap();
+        let procs = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&procs_path)
+            .unwrap();
+        let procs_fd = procs.as_raw_fd();
+        let working_dir_c =
+            std::ffi::CString::new(working_dir.to_str().unwrap().as_bytes()).unwrap();
+
+        let mut command = std::process::Command::new("pwd");
+        unsafe {
+            command.pre_exec(move || super::enter_contained_frame(procs_fd, None, &working_dir_c));
+        }
+        let output = command.output().unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            working_dir.to_str().unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&procs_path).unwrap(), "0");
+
+        // A working dir the frame's user can't enter fails the launch
+        let missing = std::ffi::CString::new("/nonexistent/rqd/working/dir").unwrap();
+        let mut command = std::process::Command::new("pwd");
+        unsafe {
+            command.pre_exec(move || super::enter_contained_frame(procs_fd, None, &missing));
+        }
+        assert!(command.output().is_err());
+    }
+
+    #[tokio::test]
+    async fn snapshot_writes_leave_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshots_path = dir.path().to_string_lossy().to_string();
+        let frame = create_running_frame_cfg("true", 1, 1, HashMap::new(), "", |cfg| {
+            cfg.snapshots_path = snapshots_path
+        });
+        frame.start(12345);
+        let snapshot_path = frame.snapshot_path().unwrap();
+        let snapshot_name = std::path::Path::new(&snapshot_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        frame.create_snapshot().await.expect("write snapshot");
+        assert_eq!(file_names(dir.path()), vec![snapshot_name.clone()]);
+        let complete = std::fs::read(&snapshot_path).unwrap();
+        RunningFrame::from_snapshot(&snapshot_path, frame.config.clone())
+            .await
+            .expect("load snapshot");
+
+        // A failed write leaves the snapshot under the final name as it was. A non-empty
+        // directory in the way makes the rename fail.
+        std::fs::remove_file(&snapshot_path).unwrap();
+        std::fs::create_dir(&snapshot_path).unwrap();
+        std::fs::write(std::path::Path::new(&snapshot_path).join("in_the_way"), "").unwrap();
+        frame.create_snapshot().await.expect_err("rename must fail");
+        assert_eq!(file_names(dir.path()), vec![snapshot_name]);
+        assert!(!complete.is_empty());
     }
 
     #[tokio::test]
@@ -2263,6 +2628,49 @@ mod tests {
         frame.start(12345);
         frame.get_pid_to_kill("manual kill").unwrap();
         assert_eq!(frame.scan_log_for_exit_status_override(1).await, None);
+        let _ = std::fs::remove_file(&frame.log_path);
+    }
+
+    #[test]
+    fn test_kill_request_time_is_the_first_request() {
+        let frame = frame_with_license_rule("", LICENSE_LOG);
+        frame.get_pid_to_kill("too early").unwrap_err();
+        assert!(frame.kill_requested_at.get().is_none());
+
+        frame.start(12345);
+        frame.get_pid_to_kill("first kill").unwrap();
+        let first = *frame.kill_requested_at.get().unwrap();
+        frame.get_pid_to_kill("second kill").unwrap();
+        assert_eq!(*frame.kill_requested_at.get().unwrap(), first);
+        let _ = std::fs::remove_file(&frame.log_path);
+    }
+
+    #[test]
+    fn test_dangling_expires_when_no_exit_was_observed() {
+        let frame = frame_with_license_rule("", LICENSE_LOG);
+        frame.start(12345);
+        assert!(!frame.is_dangling_expired());
+
+        frame.mark_dangling();
+        assert!(!frame.is_dangling_expired(), "still within the grace");
+
+        *frame.dangling_state_registed_at.write().unwrap() =
+            Some(SystemTime::now() - Duration::from_secs(60));
+        assert!(frame.is_dangling_expired());
+        let _ = std::fs::remove_file(&frame.log_path);
+    }
+
+    #[test]
+    fn test_dangling_never_expires_once_the_run_task_saw_the_exit() {
+        // The wrapper has exited and the run task is still draining the log or reaping the
+        // cgroup: however long that takes, the run task reports the real exit status.
+        let frame = frame_with_license_rule("", LICENSE_LOG);
+        frame.start(12345);
+        frame.exit_observed.store(true, Ordering::SeqCst);
+        *frame.dangling_state_registed_at.write().unwrap() =
+            Some(SystemTime::now() - Duration::from_secs(3600));
+
+        assert!(!frame.is_dangling_expired());
         let _ = std::fs::remove_file(&frame.log_path);
     }
 

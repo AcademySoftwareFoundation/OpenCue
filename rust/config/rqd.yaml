@@ -224,6 +224,29 @@ runner:
   # Default: false
   # force_kill_after_timeout: false
 
+  # Contain each frame in its own cgroup (<service cgroup>/frames/<launch_id>), so
+  # every process a frame starts is accounted for and killed with it, including
+  # processes that leave its session or double fork, and whatever a frame leaves
+  # behind is killed when its wrapper exits. Linux only; needs cgroup v2 and the
+  # service cgroup delegated to RQD (Delegate=yes, as in the shipped
+  # openrqd.service). Delegate=yes is required and RQD does not verify it:
+  # without it, systemd may move or kill frame processes on unit changes. When
+  # cgroup v2 is unavailable or the frames cgroup can't be created, RQD logs a
+  # warning at startup and tracks frames by session. Read at startup.
+  #
+  # Restarting RQD kills contained frames that have no snapshot, as it can't
+  # account for their cores: all frames launched with frame_recovery_enabled off,
+  # and all running frames when snapshots_path changed across the restart.
+  # Default: true on Linux, false elsewhere
+  # frame_cgroups: true
+
+  # How long a frame contained in a cgroup gets to exit after the SIGTERM of a
+  # kill request before everything left in its cgroup is SIGKILLed. Frames
+  # without a cgroup follow kill_monitor_timeout/force_kill_after_timeout.
+  # Clamped to between 1s and 1h.
+  # Default: 30s
+  # frame_cgroup_kill_grace_period: 30s
+
   # Default Docker image to use when run_on_docker is enabled
   # Default: ubuntu:latest
   # docker_default_image: "ubuntu:latest"
@@ -245,12 +268,10 @@ runner:
   # When enabled, every frame runs under a small wrapper script that records its exit status
   # to an exit file. A restarted RQD re-attaches to frames that are still running and reports
   # the real exit status of frames that finished while it was down. When disabled, frames run
-  # their command directly (pre-recovery behaviour) and any frame recovered after a restart is
-  # reported to Cuebot as terminated (exit 1 / SIGTERM) so it gets rescheduled.
+  # their command directly (pre-recovery behaviour).
   #
-  # Frame snapshots are written either way, so a restarted RQD always re-attaches to (and
-  # eventually reports on) the frames it left behind. This flag only controls whether the
-  # frame's real exit status survives the restart.
+  # Frame snapshots are only written with recovery on: frames launched with it off are not
+  # re-attached after a restart.
   #
   # This is the kill switch for the feature: it is reloaded live (see
   # log_exit_status_rules_reload_interval below) and read when a frame is launched, so turning

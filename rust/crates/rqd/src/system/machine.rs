@@ -56,7 +56,7 @@ use crate::{
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", debug_assertions)))]
 use super::linux::LinuxSystem;
-use super::manager::{HostMemSnapshot, PeerMem, SystemManagerType};
+use super::manager::{FrameLaunch, HostMemSnapshot, Lineage, PeerMem, SystemManagerType};
 #[cfg(feature = "nimby")]
 use crate::system::nimby::Nimby;
 
@@ -531,6 +531,10 @@ impl MachineMonitor {
                         }
                     }
                     _ = interval.tick() => {
+                        #[cfg(unix)]
+                        if let Some(frame_cgroups) = super::cgroup::frame_cgroups() {
+                            frame_cgroups.retry_failed_reaps();
+                        }
                         self.collect_and_send_host_report().await?;
                         self.check_idle_action().await;
 
@@ -884,23 +888,22 @@ impl MachineMonitor {
 
         // Collect stats about the procs related to each frame. This reads /proc and stats the
         // frame log (possibly on a network filesystem), so it runs on the blocking pool.
-        let frame_procs: Vec<(u32, String)> = running_frames
+        let frame_procs: Vec<(FrameLaunch, u32, String)> = running_frames
             .iter()
             .map(|(running_frame, running_state)| {
-                (running_state.pid, running_frame.log_path.clone())
+                (
+                    running_frame.launch(),
+                    running_state.pid,
+                    running_frame.log_path.clone(),
+                )
             })
             .collect();
         let system_manager = Arc::clone(&self.system_manager);
         let all_proc_stats = tokio::task::spawn_blocking(move || {
             frame_procs
                 .into_iter()
-                .map(|(pid, log_path)| {
-                    system_manager
-                        .collect_proc_stats(pid, log_path)
-                        .unwrap_or_else(|err| {
-                            warn!("Failed to collect proc_stats. {}", err);
-                            None
-                        })
+                .map(|(launch, pid, log_path)| {
+                    system_manager.collect_proc_stats(launch, pid, log_path)
                 })
                 .collect::<Vec<_>>()
         })
@@ -908,9 +911,18 @@ impl MachineMonitor {
         .map_err(|err| miette!("Proc stats collection task failed: {err}"))?;
 
         // Handle Running frames separately to avoid deadlocks when trying to get a frame state
-        for ((running_frame, running_state), proc_stats_opt) in
+        for ((running_frame, running_state), proc_stats_result) in
             running_frames.iter().zip(all_proc_stats)
         {
+            let proc_stats_opt = match proc_stats_result {
+                Ok(proc_stats_opt) => proc_stats_opt,
+                // Not knowing whether the frame's processes are running is no sign the frame
+                // is gone: skip it until its stats can be read again.
+                Err(err) => {
+                    warn!("Failed to collect proc_stats of {}. {}", running_frame, err);
+                    continue;
+                }
+            };
             if let Some(proc_stats) = proc_stats_opt {
                 // Mark memory aggressor frames
                 if running_frame.request.soft_memory_limit > 0
@@ -1781,19 +1793,23 @@ pub trait Machine {
     /// A value > 1 indicates hyperthreading is enabled.
     async fn get_hyperthreading_multiplier(&self) -> u32;
 
-    /// Send a signal to kill a process
+    /// Send a signal (SIGTERM, or SIGKILL when `force`) to the processes of the frame `launch`:
+    /// every member of its cgroup when it is contained, otherwise the process group of `pid`
+    /// (the wrapper leads its own session, so pgid == `pid`); other process groups in that
+    /// session aren't reached. On Windows, with or without `force`, the process tree of `pid` is
+    /// killed. Nothing is signaled once the cgroup of a contained launch is gone.
     ///
     /// # Returns Errors:
     ///  * [EINVAL] The value of the sig argument is an invalid or unsupported signal number.
     ///  * [EPERM] The process does not have permission to send the signal to any receiving process.
     ///  * [ESRCH] No process or process group can be found corresponding to that specified by pid.
-    async fn kill_session(&self, pid: u32, force: bool) -> Result<()>;
+    async fn kill_session(&self, launch: FrameLaunch, pid: u32, force: bool) -> Result<()>;
 
     async fn force_kill(&self, pids: &[u32]) -> Result<()>;
 
-    /// Check if this pid and any of its children are still active
-    /// Returns the list of active children, and none if the pid itself is not active
-    async fn get_active_proc_lineage(&self, pid: u32) -> Option<Vec<u32>>;
+    /// Returns the processes of the frame `launch` that are still active: members of its cgroup
+    /// when it is contained, otherwise the session led by `pid`.
+    async fn get_active_proc_lineage(&self, launch: FrameLaunch, pid: u32) -> Lineage;
 
     async fn lock_cores(&self, count: u32) -> u32;
 
@@ -1915,15 +1931,15 @@ impl Machine for MachineMonitor {
         self.system_manager.hyperthreading_multiplier()
     }
 
-    async fn kill_session(&self, pid: u32, force: bool) -> Result<()> {
+    async fn kill_session(&self, launch: FrameLaunch, pid: u32, force: bool) -> Result<()> {
         // On Windows the kill scans the process table under the sysinfo mutex, so it runs on the
         // blocking pool like the other process-table work.
         let system_manager = Arc::clone(&self.system_manager);
         tokio::task::spawn_blocking(move || {
             if force {
-                system_manager.force_kill_session(pid)
+                system_manager.force_kill_session(launch, pid)
             } else {
-                system_manager.kill_session(pid)
+                system_manager.kill_session(launch, pid)
             }
         })
         .await
@@ -1934,8 +1950,8 @@ impl Machine for MachineMonitor {
         self.system_manager.force_kill(pids)
     }
 
-    async fn get_active_proc_lineage(&self, pid: u32) -> Option<Vec<u32>> {
-        self.system_manager.get_proc_lineage(pid)
+    async fn get_active_proc_lineage(&self, launch: FrameLaunch, pid: u32) -> Lineage {
+        self.system_manager.get_proc_lineage(launch, pid)
     }
 
     async fn lock_cores(&self, count: u32) -> u32 {

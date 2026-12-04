@@ -43,26 +43,73 @@ pub trait SystemManager {
     /// Creates an user if it doesn't already exist
     fn create_user_if_unexisting(&self, username: &str, uid: u32, gid: u32) -> Result<u32>;
 
-    /// Collects stats of a process
-    fn collect_proc_stats(&self, pid: u32, log_path: String) -> Result<Option<ProcessStats>>;
+    /// Collects stats of the processes of the frame `launch`, whose wrapper process `pid` leads
+    /// its session.
+    ///
+    /// The processes are the members of the launch's cgroup when it is contained (see
+    /// [`FrameLaunch::contained`]), otherwise the processes in the session of `pid`. Either way
+    /// the stats come from per-process data. Returns `None` once `pid` is no longer active, and
+    /// fails when that can't be told, such as when a contained launch's cgroup can't be looked up.
+    fn collect_proc_stats(
+        &self,
+        launch: FrameLaunch,
+        pid: u32,
+        log_path: String,
+    ) -> Result<Option<ProcessStats>>;
 
     /// Update info about procs currently active
     fn refresh_procs(&self);
 
-    /// Kill a session using the session pid
-    fn kill_session(&self, session_pid: u32) -> Result<()>;
+    /// Sends SIGTERM to the processes of the frame `launch`: every member of its cgroup when it
+    /// is contained, otherwise the process group of `session_pid` (pgid == `session_pid`, as the
+    /// wrapper calls `setsid`), which leaves out other process groups in its session. On Windows
+    /// the process tree of `session_pid` is killed instead. Nothing is signaled once the cgroup
+    /// of a contained launch is gone, and it fails when the cgroup can't be looked up.
+    fn kill_session(&self, launch: FrameLaunch, session_pid: u32) -> Result<()>;
 
-    /// Force kill a session using the session pid
-    fn force_kill_session(&self, session_pid: u32) -> Result<()>;
+    /// Sends SIGKILL to the processes of the frame `launch`, picked as in
+    /// [`Self::kill_session`]. On Windows this is the same process-tree kill.
+    fn force_kill_session(&self, launch: FrameLaunch, session_pid: u32) -> Result<()>;
 
     /// Force kill a list of pids
     fn force_kill(&self, pids: &[u32]) -> Result<()>;
 
-    /// Returns the list of active children, and none if the pid itself is not active
-    fn get_proc_lineage(&self, pid: u32) -> Option<Vec<u32>>;
+    /// Returns the active processes of the frame `launch`, picked as in
+    /// [`Self::collect_proc_stats`].
+    fn get_proc_lineage(&self, launch: FrameLaunch, pid: u32) -> Lineage;
 
     /// Request a system reboot
     fn reboot(&self) -> Result<()>;
+}
+
+/// A launch of a frame (see `RunningFrame::launch_id`), as the system tracks its processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameLaunch {
+    /// Names the launch's cgroup.
+    pub id: Uuid,
+    /// Whether the launch's processes run in its cgroup. A contained launch is only ever tracked
+    /// through the cgroup, so once the cgroup is gone the launch has no processes left. A launch
+    /// that isn't contained is tracked by the session of its wrapper process.
+    pub contained: bool,
+}
+
+/// The processes of a frame launch still active, as returned by
+/// [`SystemManager::get_proc_lineage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lineage {
+    /// Pids of the processes still active.
+    Active(Vec<u32>),
+    /// No process of the launch is left.
+    Gone,
+    /// The processes couldn't be read this time, for instance on a transient cgroupfs error.
+    Unknown,
+}
+
+impl From<Option<Vec<u32>>> for Lineage {
+    /// Maps a session's processes, `None` when the session has none left.
+    fn from(pids: Option<Vec<u32>>) -> Self {
+        pids.map_or(Lineage::Gone, Lineage::Active)
+    }
 }
 
 #[derive(Debug, Clone, Diagnostic, Error)]
