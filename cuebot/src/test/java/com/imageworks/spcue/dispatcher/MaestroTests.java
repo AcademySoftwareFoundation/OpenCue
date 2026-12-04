@@ -2340,6 +2340,22 @@ public class MaestroTests {
     }
 
     @Test
+    public void anIdleSeatlessHostDoesNotMaskABusySeatedOne() throws Exception {
+        // "free" fits the layer right now but can't give it a seat; busy big0 holds the seat
+        // and frees for it once drained, so the layer is waiting on capacity, not a license.
+        List<Maestro.BookableHost> farm = mixedFarm();
+        farm.add(gateHost("free", 256, 1024, 0, 0, 0));
+        GateTick tick = new GateTick().pastThreshold("wide");
+        tick.limitBudgets.put("lic", fullSeats("big0"));
+        tick.run(farm, seatLayer());
+        assertEquals("capacity", map(tick.s, "waitReasonByLayer").get("wide"));
+        assertTrue("debt accrues", tick.debt("wide") > 300_000L);
+        assertTrue(tick.requested("wide"));
+        for (Maestro.BookableHost h : tick.reqs.get(0).fullHosts)
+            assertEquals("only the seated host is offered", "big0", h.hostId);
+    }
+
+    @Test
     public void reservationTargetsSkipHostsWithoutASeat() throws Exception {
         GateTick tick = new GateTick().pastThreshold("wide");
         tick.limitBudgets.put("lic", fullSeats("big0", "big1"));

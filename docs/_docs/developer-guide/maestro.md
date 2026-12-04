@@ -248,7 +248,9 @@ conservative backfill):
 
   A layer that placed this tick, or has no waiting frames, decays too. A
   layer bound to HOST limits whose seat is held by a busy fitting host still
-  accrues (freed cores there would let it run), and when it reserves it
+  accrues (freed cores there would let it run), even when some idle host fits
+  it but can't give it a seat: its fit is judged only on hosts it can get a
+  seat on. When it reserves it
   targets only hosts it can get a seat on: hosts already holding the seat, or
   any host while seats remain. A host it already holds is not released if its
   seat goes away; seat counts fluctuate and releasing on them would thrash.

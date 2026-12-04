@@ -4011,7 +4011,8 @@ public class Maestro {
      * and {@code no fit} when idle cores exist but none fits (slivers too small for a wide frame,
      * or memory / gpu short): the shape mismatch worth investigating. A layer bound to HOST limits
      * is {@code no license} when none of the hosts it can ever fit, busy ones included, can give it
-     * a seat: freed cores could never help it.
+     * a seat: freed cores could never help it. Otherwise its fit is judged only on the idle hosts
+     * that can give it a seat.
      *
      * {@code hosts} are the idle hosts it could place on this tick; {@code fullHosts} every host it
      * may use, idle or busy.
@@ -4026,9 +4027,13 @@ public class Maestro {
             return "limit";
         if (limitUsable <= 0)
             return "no license";
-        if (limitSeatPools != null
-                && seatedHosts(candidate, fullHosts, limitSeatPools, limitSeats).isEmpty())
-            return "no license";
+        if (limitSeatPools != null) {
+            if (seatedHosts(candidate, fullHosts, limitSeatPools, limitSeats).isEmpty())
+                return "no license";
+            // Judge fit only on idle hosts it can get a seat on: an idle seatless host must not
+            // mask a busy one that holds the seat and frees for it once drained.
+            hosts = seatedHosts(candidate, hosts, limitSeatPools, limitSeats);
+        }
         String fit = classifyFragmentation(candidate, hosts);
         if ("fit".equals(fit))
             fit = fitGateReason(candidate, hosts, limitSeatPools, limitSeats);
