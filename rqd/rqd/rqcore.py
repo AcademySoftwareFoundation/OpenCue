@@ -416,7 +416,9 @@ class RqCore(object):
             log.warning(err)
             raise rqd.rqexceptions.InvalidUserException(err)
 
-        if runFrame.num_cores <= 0:
+        # Slot-based frames reserve 0 cores and run unpinned, capped by concurrency
+        # slots that Cuebot accounts for; every other frame needs at least one core.
+        if runFrame.num_cores < 0 or (runFrame.num_cores == 0 and runFrame.slots_required <= 0):
             err = "Not launching, numCores must be > 0"
             log.warning(err)
             raise rqd.rqexceptions.CoreReservationFailureException(err)
@@ -1199,16 +1201,21 @@ exec su -s %s %s -c "echo \$$; %s /usr/bin/time -p -o %s %s %s"
         # Handle memory limits. Cuebot users KB docker uses Bytes.
         # Docker min requirement is 6MB, if request is bellow limit, give the frame a reasonable
         # amount of memory.
-        soft_memory_limit = runFrame.soft_memory_limit * 1000
-        if soft_memory_limit <= 6291456:
-            logging.warning("Frame requested %s bytes of soft_memory_limit, which is lower than "
-                            "minimum required. Running with 1MB", soft_memory_limit)
-            soft_memory_limit = "1GB"
-        hard_memory_limit = runFrame.hard_memory_limit * 1000
-        if hard_memory_limit <= 6291456:
-            logging.warning("Frame requested %s bytes of hard_memory_limit, which is lower than "
-                            "minimum required. Running with 2MB", hard_memory_limit)
-            hard_memory_limit = "2GB"
+        if runFrame.slots_required > 0:
+            # Slot-based frames ignore memory: their container gets no memory limits.
+            soft_memory_limit = None
+            hard_memory_limit = None
+        else:
+            soft_memory_limit = runFrame.soft_memory_limit * 1000
+            if soft_memory_limit <= 6291456:
+                logging.warning("Frame requested %s bytes of soft_memory_limit, which is lower "
+                                "than minimum required. Running with 1MB", soft_memory_limit)
+                soft_memory_limit = "1GB"
+            hard_memory_limit = runFrame.hard_memory_limit * 1000
+            if hard_memory_limit <= 6291456:
+                logging.warning("Frame requested %s bytes of hard_memory_limit, which is lower "
+                                "than minimum required. Running with 2MB", hard_memory_limit)
+                hard_memory_limit = "2GB"
 
         # Write command to a file on the job tmpdir to simplify replaying a frame
         command = self._createCommandFile(command)

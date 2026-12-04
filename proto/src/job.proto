@@ -126,6 +126,8 @@ service GroupInterface {
     // Set the group's Max Cores value
     rpc SetMaxCores(GroupSetMaxCoresRequest) returns (GroupSetMaxCoresResponse);
 
+    rpc SetMaxSlots(GroupSetMaxSlotsRequest) returns (GroupSetMaxSlotsResponse);
+
     // Set the groups Min Cores values
     rpc SetMinCores(GroupSetMinCoresRequest) returns (GroupSetMinCoresResponse);
 
@@ -263,6 +265,8 @@ service JobInterface {
 
     // Sets the maximum number of procs that can run on this job
     rpc SetMaxCores(JobSetMaxCoresRequest) returns (JobSetMaxCoresResponse);
+
+    rpc SetMaxSlots(JobSetMaxSlotsRequest) returns (JobSetMaxSlotsResponse);
 
     // Sets the default maximum number of frame retries for the job. One
     // a frame has retried this many times it will automatically go
@@ -533,6 +537,9 @@ message Frame {
     int64 used_pss = 25;
     int32 eligible_time = 26;
     int32 submission_time = 27;
+    // Concurrency slots the frame reserves on a slot host: its layer's slots_required
+    // (0 = not slot-based).
+    int32 slots_required = 28;
 }
 
 // Object for frame searching
@@ -613,6 +620,9 @@ message Group {
     float default_job_max_gpus = 13;
     float min_gpus = 14;
     float max_gpus = 15;
+    // Max concurrent slots for slot-based layers in this group (-1 unlimited, 0 reject-all).
+    // Unset when the Cuebot predates slot-based booking, so read it as -1.
+    optional int32 max_slots = 16;
 }
 
 message GroupSeq {
@@ -627,6 +637,8 @@ message GroupStats {
     int32 pending_jobs = 5;
     float reserved_cores = 6;
     float reserved_gpus = 7;
+    // Concurrency slots reserved by the running frames of the group's jobs.
+    int32 reserved_slots = 8;
 }
 
 // JOB ----
@@ -657,6 +669,9 @@ message Job {
     float max_gpus = 22;
     string loki_url = 23;
     int32 eligible_time = 24;
+    // Max concurrent slots for slot-based layers in this job (-1 unlimited, 0 reject-all).
+    // Unset when the Cuebot predates slot-based booking, so read it as -1.
+    optional int32 max_slots = 25;
 }
 
 // Use to filter the job search.  Please note that by searching for non-pending jobs, the output is limited to 200 jobs
@@ -702,6 +717,10 @@ message JobStats {
     float reserved_gpus = 24;
     int64 max_gpu_memory = 25;
     int64 max_pss = 26;
+    // Concurrency slots reserved by the job's running frames on slot hosts.
+    int32 reserved_slots = 27;
+    // Layers of the job that book slots instead of cores (slots_required > 0).
+    int32 slot_layers = 28;
 }
 
 // LAYER ----
@@ -744,6 +763,8 @@ message Layer {
     // Read-only. The per-frame memory (KB) the scheduler last booked this layer at, on
     // scheduler-managed shows; 0 = not sized yet.
     int64 booked_memory = 28;
+    // Concurrency slots each frame of this layer requires (0 = not slot-based).
+    int32 slots_required = 29;
 }
 
 message LayerSeq {
@@ -801,6 +822,9 @@ message NestedGroup {
     float min_gpus = 16;
     float max_gpus = 17;
     repeated Job inline_jobs = 18;
+    // Max concurrent slots for slot-based layers in this group (-1 unlimited, 0 reject-all).
+    // Unset when the Cuebot predates slot-based booking, so read it as -1.
+    optional int32 max_slots = 19;
 }
 
 message NestedGroupSeq {
@@ -1125,6 +1149,14 @@ message GroupSetMaxCoresRequest {
 }
 
 message GroupSetMaxCoresResponse {} // Empty
+
+// SetMaxSlots
+message GroupSetMaxSlotsRequest {
+    Group group = 1;
+    int32 max_slots = 2;
+}
+
+message GroupSetMaxSlotsResponse {} // Empty
 
 // SetMinCores
 message GroupSetMinCoresRequest {
@@ -1478,6 +1510,14 @@ message JobSetMaxCoresRequest {
 }
 
 message JobSetMaxCoresResponse {} // Empty
+
+// SetMaxSlots
+message JobSetMaxSlotsRequest {
+    Job job = 1;
+    int32 val = 2;
+}
+
+message JobSetMaxSlotsResponse {} // Empty
 
 // SetMaxGpus
 message JobSetMaxGpusRequest {

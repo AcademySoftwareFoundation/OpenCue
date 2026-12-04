@@ -178,6 +178,8 @@ class AbstractActions(object):
                     self.__iconCache[icon_key] = QtGui.QIcon(":%s.png" % info[ICON])
 
             action = QtWidgets.QAction(self.__iconCache[icon_key], info[TITLE], self._caller)
+            if info[TOOLTIP]:
+                action.setToolTip(info[TOOLTIP])
 
             if not callback:
                 callback = actionName
@@ -406,6 +408,29 @@ class JobActions(AbstractActions):
             if choice:
                 self._runAction("Set maximum cores", jobs,
                                 lambda job: job.setMaxCores(float(value)))
+
+    def canSetMaxSlots(self, rpcObjects=None):
+        """Returns True unless a selected job comes from a Cuebot that predates
+        slot-based booking, which has no call to set the limit."""
+        jobs = self._getOnlyJobObjects(rpcObjects)
+        return all(job.data.HasField("max_slots") for job in jobs)
+
+    setMaxSlots_info = ["Set Maximum Slots...", "Set Job(s) Maximum Slots", "configure"]
+
+    def setMaxSlots(self, rpcObjects=None):
+        jobs = self._getOnlyJobObjects(rpcObjects)
+        if jobs:
+            current = max([cuegui.Utils.getSlotLimit(job.data, "max_slots") for job in jobs])
+            title = "Set Maximum Slots"
+            body = "Please enter the new maximum slots value for the slot-based layers:\n" \
+                   "-1 = unlimited, 0 = reject all slot work"
+            (value, choice) = QtWidgets.QInputDialog.getInt(self._caller,
+                                                            title, body,
+                                                            current,
+                                                            -1, cuegui.Constants.QT_MAX_INT, 1)
+            if choice:
+                self._runAction("Set maximum slots", jobs,
+                                lambda job: job.setMaxSlots(int(value)))
 
     setMinGpus_info = ["Set Minimum Gpus...", "Set Job(s) Minimum Gpus", "configure"]
     def setMinGpus(self, rpcObjects=None):
@@ -694,6 +719,36 @@ class JobActions(AbstractActions):
                     cuegui.Utils.showErrorMessageBox(
                         AbstractActions.USER_INTERACTION_PERMISSIONS.format(
                             "retry dead for some of the selected jobs",
+                            ", ".join(blocked_job_owners)))
+
+    retryUnsuccessful_info = ["Retry unsuccessful frames",
+                              "Retry the dead and eaten frames of the selected jobs",
+                              "retry"]
+
+    def retryUnsuccessful(self, rpcObjects=None):
+        # Jobs with nothing to retry, or whose frames are readonly, are not sent to Cuebot.
+        jobs = [job for job in self._getOnlyJobObjects(rpcObjects)
+                if cuegui.Utils.hasUnsuccessfulFrames(job)
+                and not cuegui.Utils.isFinishedJobReadonly(job)]
+        if jobs:
+            if cuegui.Utils.questionBoxYesNo(self._caller, "Confirm",
+                                             "Retry all DEAD and EATEN frames in selected jobs?",
+                                             [job.data.name for job in jobs]):
+                blocked_job_owners = []
+                authorized_jobs = []
+                for job in jobs:
+                    if not cuegui.Utils.isPermissible(job):
+                        blocked_job_owners.append(job.username())
+                    else:
+                        authorized_jobs.append(job)
+                self._runAction("Retry unsuccessful frames", authorized_jobs,
+                                lambda job: job.retryFrames(
+                                    state=[opencue_proto.job_pb2.DEAD,
+                                           opencue_proto.job_pb2.EATEN]))
+                if blocked_job_owners:
+                    cuegui.Utils.showErrorMessageBox(
+                        AbstractActions.USER_INTERACTION_PERMISSIONS.format(
+                            "retry unsuccessful frames for some of the selected jobs",
                             ", ".join(blocked_job_owners)))
 
     dropExternalDependencies_info = ["Drop External Dependencies", None, "kill"]
@@ -1163,8 +1218,34 @@ class LayerActions(AbstractActions):
                 if cuegui.Utils.questionBoxYesNo(self._caller, "Confirm",
                                                  "Retry all DEAD frames in selected layers?",
                                                  [layer.data.name for layer in layers]):
-                    layers[-1].parent().retryFrames(layer=[layer.data.name for layer in layers],
-                                                    state=[opencue.api.job_pb2.DEAD])
+                    # The source is the layers' job, so it is not fetched from Cuebot again.
+                    self._getSource().retryFrames(layer=[layer.data.name for layer in layers],
+                                                  state=[opencue.api.job_pb2.DEAD])
+                    self._update()
+
+    retryUnsuccessful_info = ["Retry unsuccessful frames",
+                              "Retry the dead and eaten frames of the selected layers",
+                              "retry"]
+
+    def retryUnsuccessful(self, rpcObjects=None):
+        layers = [layer for layer in self._getOnlyLayerObjects(rpcObjects)
+                  if cuegui.Utils.hasUnsuccessfulFrames(layer)]
+        if layers:
+            if not cuegui.Utils.isPermissible(self._getSource()):
+                cuegui.Utils.showErrorMessageBox(
+                    AbstractActions.USER_INTERACTION_PERMISSIONS.format(
+                        "retry unsuccessful frames in layers",
+                        self._getSource().username())
+                )
+            else:
+                if cuegui.Utils.questionBoxYesNo(self._caller, "Confirm",
+                                                 "Retry all DEAD and EATEN frames in selected "
+                                                 "layers?",
+                                                 [layer.data.name for layer in layers]):
+                    # One call to Cuebot for all the layers, on the source, which is their job.
+                    self._getSource().retryFrames(layer=[layer.data.name for layer in layers],
+                                                  state=[opencue.api.job_pb2.DEAD,
+                                                         opencue.api.job_pb2.EATEN])
                     self._update()
 
     markdone_info = ["Mark done", None, "markdone"]
@@ -1842,6 +1923,27 @@ class SubscriptionActions(AbstractActions):
                 self._runAction("Set subscription burst", subs,
                                 lambda sub: sub.setBurst(int(value*100.0)))
 
+    def canEditMaxSlots(self, rpcObjects=None):
+        """Returns True unless a selected subscription comes from a Cuebot that
+        predates slot-based booking, which has no call to set the limit."""
+        subs = self._getSelected(rpcObjects)
+        return all(sub.data.HasField("max_slots") for sub in subs)
+
+    editMaxSlots_info = ["Edit Subscription Max Slots...", None, "configure"]
+    def editMaxSlots(self, rpcObjects=None):
+        subs = self._getSelected(rpcObjects)
+        if subs:
+            current = max([cuegui.Utils.getSlotLimit(sub.data, "max_slots") for sub in subs])
+            title = "Edit Subscription Max Slots"
+            body = "Please enter the maximum number of slots that this " \
+                   "subscription's slot-based layers should be allowed to reserve:\n" \
+                   "-1 = unlimited, 0 = reject all slot work"
+            (value, choice) = QtWidgets.QInputDialog.getInt(
+                self._caller, title, body, current, -1, cuegui.Constants.QT_MAX_INT, 1)
+            if choice:
+                self._runAction("Set subscription max slots", subs,
+                                lambda sub: sub.setMaxSlots(int(value)))
+
     delete_info = ["Delete Subscription", None, "configure"]
     def delete(self, rpcObjects=None):
         subs = self._getSelected(rpcObjects)
@@ -1958,6 +2060,85 @@ class HostActions(AbstractActions):
         hosts = list({host.data.name for host in hosts})
         if hosts:
             self.app.view_procs.emit(hosts)
+
+    def canSetConcurrentSlotsLimit(self, rpcObjects=None):
+        """Returns True unless a selected host comes from a Cuebot that predates
+        slot-based booking, which has no call to set the limit."""
+        hosts = self._getOnlyHostObjects(rpcObjects)
+        return all(host.data.HasField("concurrent_slots_limit") for host in hosts)
+
+    setConcurrentSlotsLimit_info = ["Update Slot Limit...", None, "configure"]
+
+    def setConcurrentSlotsLimit(self, rpcObjects=None):
+        """Set the concurrent slots limit for selected hosts."""
+        hosts = self._getOnlyHostObjects(rpcObjects)
+        if not hosts:
+            return
+
+        # Current value from the first selected host.
+        current = (cuegui.Utils.getSlotLimit(hosts[0].data, "concurrent_slots_limit")
+                   if len(hosts) == 1 else -1)
+
+        title = "Set Concurrent Slots Limit"
+        body = "Enter the maximum concurrent slots for this host.\n" \
+               "When >= 0 the host becomes slot-based: it only runs layers with a " \
+               "slots_required field (regular cores/memory/gpu booking is disabled).\n\n" \
+               "-1 = regular host (disable slot mode)\n" \
+               " 0 = slot host, but reject all slot work\n" \
+               " N = allow up to N concurrent slots"
+
+        (value, choice) = QtWidgets.QInputDialog.getInt(
+            self._caller,
+            title,
+            body,
+            current,  # current value
+            -1,  # minimum value (-1 disables slot mode)
+            10000,  # maximum value
+            1,  # step
+        )
+
+        if choice:
+            busy = self._hostsRunningFramesOnSlotModeChange(hosts, int(value))
+            # A failed lookup leaves it unknown whether a host runs frames, so change none.
+            if busy is None:
+                return
+            if busy and not cuegui.Utils.questionBoxYesNo(
+                    self._caller,
+                    "Hosts Are Running Frames",
+                    "These hosts are running frames. Switching a host between slot-based "
+                    "and regular booking doesn't stop its frames, and the new kind of work "
+                    "is booked without counting them, which can overload the host.\n\n"
+                    "To avoid this, lock the hosts, wait for their frames to finish, "
+                    "change the limit, then unlock them.\n\n"
+                    "Change the limit anyway?",
+                    busy):
+                return
+            for host in hosts:
+                self.cuebotCall(
+                    host.setConcurrentSlotsLimit,
+                    "Set Concurrent Slots Limit on %s Failed" % host.data.name,
+                    int(value),
+                )
+            self._update()
+
+    def _hostsRunningFramesOnSlotModeChange(self, hosts, limit):
+        """Returns the hosts that a new concurrent slots limit switches between slot-based
+        and regular booking while they run frames, each as its name and frame count.
+        A slot frame reserves no cores, so only the host's procs show what it runs.
+        Returns None if looking up a host's procs fails."""
+        busy = []
+        for host in hosts:
+            isSlotHost = cuegui.Utils.getSlotLimit(host.data, "concurrent_slots_limit") >= 0
+            if isSlotHost == (limit >= 0):
+                continue
+            procs = self.cuebotCall(
+                host.getProcs, "Get Running Frames on %s Failed" % host.data.name)
+            # cuebotCall returns None on failure; an empty list means no running frames.
+            if procs is None:
+                return None
+            if procs:
+                busy.append("%s (%d running frames)" % (host.data.name, len(procs)))
+        return busy
 
     lock_info = ["Lock Host", None, "lock"]
 

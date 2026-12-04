@@ -680,15 +680,11 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
 
     @Override
     public HostSeq getHosts(OwnerEntity owner) {
-        StringBuilder sb = new StringBuilder(4096);
-        String query = GET_HOST;
-        query = query.replace("FROM ", "FROM owner, deed,");
-        sb.append(query);
-        sb.append("AND deed.pk_host = host.pk_host ");
-        sb.append("AND deed.pk_owner = owner.pk_owner ");
-        sb.append("AND owner.pk_owner = ?");
-
-        List<Host> hosts = getJdbcTemplate().query(sb.toString(), HOST_MAPPER, owner.getId());
+        // Filter with a subquery, not by joining owner and deed into GET_HOST's FROM: rewriting
+        // the query text would also hit the FROM of the subqueries in its select list.
+        List<Host> hosts = getJdbcTemplate().query(
+                GET_HOST + " AND host.pk_host IN (SELECT pk_host FROM deed WHERE pk_owner = ?)",
+                HOST_MAPPER, owner.getId());
         return HostSeq.newBuilder().addAllHosts(hosts).build();
     }
 
@@ -1024,6 +1020,8 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
         builder.setLockState(LockState.valueOf(SqlUtil.getString(rs, "str_lock_state")));
         builder.setHasComment(rs.getBoolean("b_comment"));
         builder.setThreadMode(ThreadMode.values()[rs.getInt("int_thread_mode")]);
+        builder.setConcurrentSlotsLimit(rs.getInt("int_concurrent_slots_limit"));
+        builder.setIdleSlots(rs.getInt("int_slots_idle"));
         builder.setOs(SqlUtil.getString(rs, "str_os"));
 
         String tags = SqlUtil.getString(rs, "str_tags");
@@ -1072,6 +1070,8 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                             .setIdleGpus(rs.getInt("int_idle_gpus"))
                             .setRunningGpus(rs.getInt("int_running_gpus"))
                             .setLockedGpus(rs.getInt("int_locked_gpus"))
+                            .setSlots(rs.getInt("int_slots"))
+                            .setAvailableSlots(rs.getInt("int_available_slots"))
                             .setHosts(rs.getInt("int_hosts"))
                             .setDownHosts(rs.getInt("int_down_hosts"))
                             .setLockedHosts(rs.getInt("int_locked_hosts")).build())
@@ -1088,7 +1088,8 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                     .setDependFrames(rs.getInt("int_depend_count"))
                     .setPendingJobs(rs.getInt("int_job_count"))
                     .setReservedCores(Convert.coreUnitsToCores(rs.getInt("int_cores")))
-                    .setReservedGpus(rs.getInt("int_gpus")).build();
+                    .setReservedGpus(rs.getInt("int_gpus"))
+                    .setReservedSlots(rs.getInt("int_slots_reserved")).build();
             return Group.newBuilder().setId(SqlUtil.getString(rs, "pk_folder"))
                     .setName(SqlUtil.getString(rs, "group_name"))
                     .setDepartment(SqlUtil.getString(rs, "str_dept"))
@@ -1100,7 +1101,7 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                     .setMaxCores(Convert.coreUnitsToCores(rs.getInt("int_max_cores")))
                     .setMinCores(Convert.coreUnitsToCores(rs.getInt("int_min_cores")))
                     .setMaxGpus(rs.getInt("int_max_gpus")).setMinGpus(rs.getInt("int_min_gpus"))
-                    .setLevel(rs.getInt("int_level"))
+                    .setMaxSlots(rs.getInt("int_max_slots")).setLevel(rs.getInt("int_level"))
                     .setParentId(SqlUtil.getString(rs, "pk_parent_folder")).setGroupStats(stats)
                     .build();
         }
@@ -1113,6 +1114,7 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                     .setMaxCores(Convert.coreUnitsToCores(rs.getInt("int_max_cores")))
                     .setMinCores(Convert.coreUnitsToCores(rs.getInt("int_min_cores")))
                     .setMaxGpus(rs.getInt("int_max_gpus")).setMinGpus(rs.getInt("int_min_gpus"))
+                    .setMaxSlots(rs.getInt("int_max_slots"))
                     .setName(SqlUtil.getString(rs, "str_name"))
                     .setPriority(rs.getInt("int_priority"))
                     .setShot(SqlUtil.getString(rs, "str_shot"))
@@ -1167,7 +1169,9 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
 
         JobStats.Builder statsBuilder = JobStats.newBuilder()
                 .setReservedCores(Convert.coreUnitsToCores(rs.getInt("int_cores")))
-                .setReservedGpus(rs.getInt("int_gpus")).setMaxRss(rs.getLong("int_max_rss"))
+                .setReservedGpus(rs.getInt("int_gpus"))
+                .setReservedSlots(rs.getInt("int_slots_reserved"))
+                .setSlotLayers(rs.getInt("int_slot_layers")).setMaxRss(rs.getLong("int_max_rss"))
                 .setMaxPss(rs.getLong("int_max_pss")).setTotalFrames(rs.getInt("int_frame_count"))
                 .setTotalLayers(rs.getInt("int_layer_count"))
                 .setWaitingFrames(rs.getInt("int_waiting_count"))
@@ -1229,6 +1233,7 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                     .setBookedMemory(rs.getLong("int_mem_booked"))
                     .setTimeout(rs.getInt("int_timeout"))
                     .setTimeoutLlu(rs.getInt("int_timeout_llu"))
+                    .setSlotsRequired(rs.getInt("int_slots_required"))
                     // layer.ts_eligible is NOT NULL by schema (defaults to layer creation time), so
                     // no submission-time fallback is needed.
                     .setEligibleTime(getEligibleTimeInEpoch(rs, null));
@@ -1316,6 +1321,7 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                             .setBurst(rs.getInt("int_burst")).setName(rs.getString("name"))
                             .setReservedCores(rs.getInt("int_cores"))
                             .setReservedGpus(rs.getInt("int_gpus")).setSize(rs.getInt("int_size"))
+                            .setMaxSlots(rs.getInt("int_max_slots"))
                             .setAllocationName(rs.getString("alloc_name"))
                             .setShowName(rs.getString("show_name"))
                             .setFacility(rs.getString("facility_name")).build();
@@ -1392,7 +1398,8 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                     .setMaxPss(rs.getLong("int_pss_max_used"))
                     .setCheckpointState(
                             CheckpointState.valueOf(SqlUtil.getString(rs, "str_checkpoint_state")))
-                    .setCheckpointCount(rs.getInt("int_checkpoint_count"));
+                    .setCheckpointCount(rs.getInt("int_checkpoint_count"))
+                    .setSlotsRequired(rs.getInt("int_slots_required"));
 
             if (SqlUtil.getString(rs, "str_host") != null) {
                 builder.setLastResource(CueUtil.buildProcName(SqlUtil.getString(rs, "str_host"),
@@ -1470,7 +1477,8 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                             ServiceDaoJdbc.splitTags(SqlUtil.getString(rs, "str_tags"))))
                     .setTimeout(rs.getInt("int_timeout"))
                     .setTimeoutLlu(rs.getInt("int_timeout_llu"))
-                    .setMinMemoryIncrease(rs.getInt("int_min_memory_increase")).build();
+                    .setMinMemoryIncrease(rs.getInt("int_min_memory_increase"))
+                    .setEmailOnFailing(rs.getBoolean("b_email_on_failing")).build();
         }
     };
 
@@ -1491,7 +1499,8 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                                     ServiceDaoJdbc.splitTags(SqlUtil.getString(rs, "str_tags"))))
                             .setTimeout(rs.getInt("int_timeout"))
                             .setTimeoutLlu(rs.getInt("int_timeout_llu"))
-                            .setMinMemoryIncrease(rs.getInt("int_min_memory_increase")).build();
+                            .setMinMemoryIncrease(rs.getInt("int_min_memory_increase"))
+                            .setEmailOnFailing(rs.getBoolean("b_email_on_failing")).build();
                     return ServiceOverride.newBuilder()
                             .setId(SqlUtil.getString(rs, "pk_show_service")).setData(data).build();
                 }
@@ -1509,6 +1518,7 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                             .setFailedFrameCount(rs.getLong("int_frame_fail_count"))
                             .setReservedCores(Convert.coreUnitsToCores(rs.getInt("int_cores")))
                             .setReservedGpus(rs.getInt("int_gpus"))
+                            .setReservedSlots(rs.getInt("int_slots_reserved"))
                             .setPendingJobs(rs.getInt("int_job_count")).build();
             return Show.newBuilder().setId(SqlUtil.getString(rs, "pk_show"))
                     .setName(SqlUtil.getString(rs, "str_name")).setActive(rs.getBoolean("b_active"))
@@ -1593,6 +1603,7 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                 + "frame.int_total_past_core_time,"
                 + "frame.int_total_past_gpu_time,"
                 + "layer.str_name AS layer_name,"
+                + "layer.int_slots_required,"
                 + "job.str_name AS job_name,"
                 + "job.ts_started AS job_ts_started,"
                 + "frame_state_display_overrides.* "
@@ -1724,7 +1735,20 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                 + "vs_alloc_usage.int_locked_gpus,"
                 + "vs_alloc_usage.int_hosts,"
                 + "vs_alloc_usage.int_locked_hosts,"
-                + "vs_alloc_usage.int_down_hosts "
+                + "vs_alloc_usage.int_down_hosts,"
+                + "COALESCE((SELECT SUM(host.int_concurrent_slots_limit) FROM host "
+                    + "WHERE host.pk_alloc = alloc.pk_alloc "
+                    + "AND host.int_concurrent_slots_limit > 0), 0) AS int_slots,"
+                + "COALESCE((SELECT SUM(GREATEST(h.int_concurrent_slots_limit - COALESCE("
+                    + "(SELECT SUM(proc.int_slots_reserved) FROM proc "
+                    + "WHERE proc.pk_host = h.pk_host "
+                    + "AND proc.int_slots_reserved > 0), 0), 0)) "
+                    + "FROM host h, host_stat hs "
+                    + "WHERE h.pk_host = hs.pk_host "
+                    + "AND h.pk_alloc = alloc.pk_alloc "
+                    + "AND h.int_concurrent_slots_limit > 0 "
+                    + "AND h.str_lock_state = 'OPEN' "
+                    + "AND hs.str_state = 'UP'), 0) AS int_available_slots "
             + "FROM "
                 + "alloc, "
                 + "facility, "
@@ -1863,6 +1887,7 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                 + "folder.int_job_max_cores,"
                 + "folder_resource.int_min_cores,"
                 + "folder_resource.int_max_cores,"
+                + "folder_resource.int_max_slots,"
                 + "folder.int_job_min_gpus,"
                 + "folder.int_job_max_gpus,"
                 + "folder_resource.int_min_gpus,"
@@ -1875,7 +1900,11 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                 + "c.int_dead_count,"
                 + "c.int_job_count,"
                 + "c.int_cores,"
-                + "c.int_gpus "
+                + "c.int_gpus, "
+                + "COALESCE((SELECT SUM(proc.int_slots_reserved) FROM proc, job "
+                    + "WHERE proc.pk_job = job.pk_job "
+                    + "AND job.pk_folder = folder.pk_folder "
+                    + "AND proc.int_slots_reserved > 0), 0) AS int_slots_reserved "
             + "FROM "
                 + "folder, "
                 + "folder_level,"
@@ -1913,6 +1942,7 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                 + "job.pk_job,"
                 + "job.str_log_dir,"
                 + "job_resource.int_max_cores,"
+                + "job_resource.int_max_slots,"
                 + "job_resource.int_min_cores,"
                 + "job_resource.int_max_gpus,"
                 + "job_resource.int_min_gpus,"
@@ -1953,6 +1983,11 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                 + "job_mem.int_max_pss,"
                 + "(job_resource.int_cores + job_resource.int_local_cores) AS int_cores,"
                 + "(job_resource.int_gpus + job_resource.int_local_gpus) AS int_gpus, "
+                + "COALESCE((SELECT SUM(proc.int_slots_reserved) FROM proc "
+                    + "WHERE proc.pk_job = job.pk_job "
+                    + "AND proc.int_slots_reserved > 0), 0) AS int_slots_reserved, "
+                + "(SELECT COUNT(*) FROM layer WHERE layer.pk_job = job.pk_job "
+                    + "AND layer.int_slots_required > 0) AS int_slot_layers, "
                 + "job.str_loki_url "
             + "FROM "
                 + "job,"
@@ -2121,6 +2156,9 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                 + "COALESCE(vs_show_stat.int_dead_count,0) AS int_dead_count,"
                 + "COALESCE(vs_show_resource.int_cores,0) AS int_cores, "
                 + "COALESCE(vs_show_resource.int_gpus,0) AS int_gpus, "
+                + "COALESCE((SELECT SUM(proc.int_slots_reserved) FROM proc "
+                    + "WHERE proc.pk_show = show.pk_show "
+                    + "AND proc.int_slots_reserved > 0), 0) AS int_slots_reserved, "
                 + "COALESCE(vs_show_stat.int_job_count,0) AS int_job_count "
             + "FROM "
                 + "show "
@@ -2146,7 +2184,8 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                 + "service.str_tags,"
                 + "service.int_timeout,"
                 + "service.int_timeout_llu,"
-                + "service.int_min_memory_increase "
+                + "service.int_min_memory_increase,"
+                + "service.b_email_on_failing "
             + "FROM "
                 + "service ";
     // spotless:on
@@ -2166,7 +2205,8 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                 + "show_service.str_tags,"
                 + "show_service.int_timeout,"
                 + "show_service.int_timeout_llu,"
-                + "show_service.int_min_memory_increase "
+                + "show_service.int_min_memory_increase,"
+                + "show_service.b_email_on_failing "
             + "FROM "
                 + "show_service, "
                 + "show "
@@ -2215,6 +2255,13 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                 + "host.str_lock_state,"
                 + "host.b_comment,"
                 + "host.int_thread_mode,"
+                + "host.int_concurrent_slots_limit,"
+                + "CASE WHEN host.int_concurrent_slots_limit > 0 THEN "
+                    + "(host.int_concurrent_slots_limit - COALESCE("
+                    + "(SELECT SUM(proc.int_slots_reserved) FROM proc "
+                    + "WHERE proc.pk_host = host.pk_host "
+                    + "AND proc.int_slots_reserved > 0), 0)) "
+                    + "ELSE -1 END AS int_slots_idle,"
                 + "host_stat.str_os,"
                 + "host_stat.int_mem_total,"
                 + "host_stat.int_mem_free,"
@@ -2263,6 +2310,7 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                 + "subscription.pk_subscription, "
                 + "(alloc.str_name || '.' || show.str_name) AS name, "
                 + "subscription.int_burst, "
+                + "subscription.int_max_slots, "
                 + "subscription.int_size, "
                 + "subscription.int_cores, "
                 + "subscription.int_gpus, "
@@ -2314,6 +2362,7 @@ public class WhiteboardDaoJdbc extends JdbcDaoSupport implements WhiteboardDao {
                 + "frame.int_total_past_core_time,"
                 + "frame.int_total_past_gpu_time,"
                 + "layer.str_name AS layer_name,"
+                + "layer.int_slots_required,"
                 + "job.str_name AS job_name, "
                 + "job.ts_started AS job_ts_started, "
                 + "frame_state_display_overrides.*, "

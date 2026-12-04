@@ -209,6 +209,24 @@ class HostMonitorTree(cuegui.AbstractTreeWidget.AbstractTreeWidget):
                            "frame that needs it; more frames on the same host are free.\n"
                            "Names in parentheses are held outside of Cue, for example by\n"
                            "an artist logged into the machine.")
+        self.addColumn("Slots", 50, id=26,
+                       data=lambda host: (
+                           host.data.concurrent_slots_limit
+                           if cuegui.Utils.getSlotLimit(
+                               host.data, "concurrent_slots_limit") >= 0 else "-"),
+                       sort=lambda host: cuegui.Utils.getSlotLimit(
+                           host.data, "concurrent_slots_limit"),
+                       tip="When >= 0 the host is slot-based: it runs only layers with a "
+                           "slots_required field, up to this many concurrent slots "
+                           "(usually 1 frame = 1 slot). '-' means a regular cores/memory host.")
+        self.addColumn("Slots Idle", 60, id=27,
+                       data=lambda host: (
+                           host.data.idle_slots
+                           if cuegui.Utils.getSlotLimit(
+                               host.data, "concurrent_slots_limit") > 0 else "-"),
+                       sort=lambda host: host.data.idle_slots,
+                       tip="The number of slots that are not reserved by running frames.\n"
+                           "'-' means a regular cores/memory host.")
 
         self.hostSearch = opencue.search.HostSearch()
 
@@ -405,6 +423,8 @@ class HostMonitorTree(cuegui.AbstractTreeWidget.AbstractTreeWidget):
         self.__menuActions.hosts().addAction(menu, "removeTags")
         self.__menuActions.hosts().addAction(menu, "renameTag")
         self.__menuActions.hosts().addAction(menu, "changeAllocation")
+        self.__menuActions.hosts().addAction(menu, "setConcurrentSlotsLimit").setEnabled(
+            self.__menuActions.hosts().canSetConcurrentSlotsLimit(self.selectedObjects()))
         self.__menuActions.hosts().addAction(menu, "delete")
         self.__menuActions.hosts().addAction(menu, "rebootWhenIdle")
         self.__menuActions.hosts().addAction(menu, "restartServiceWhenIdle")

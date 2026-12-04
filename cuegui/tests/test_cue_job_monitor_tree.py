@@ -199,10 +199,10 @@ class CueJobMonitorTreeTests(unittest.TestCase):
         self.assertEqual(
             {'root': True, 'g1': True, 'g2': True, 'g3': False, 'g4': True}, self._expanded())
 
-    def _showJobs(self, *jobs):
+    def _showJobs(self, *jobs, **group_fields):
         """Updates the tree with the jobs in a group of the show."""
         root = opencue_proto.job_pb2.NestedGroup(id='root', name=self.show_name)
-        group = root.groups.nested_groups.add(id='g1', name='g1')
+        group = root.groups.nested_groups.add(id='g1', name='g1', **group_fields)
         group.parent.CopyFrom(opencue_proto.job_pb2.NestedGroup(id='root', name=self.show_name))
         for job in jobs:
             group.jobs.append(job.id)
@@ -246,7 +246,7 @@ class CueJobMonitorTreeTests(unittest.TestCase):
             [info[cuegui.Constants.COLUMN_INFO_DISPLAY](item.rpcObject)
              for info in tree.getColumnInfo(cuegui.Constants.TYPE_JOB)],
             display)
-        self.assertEqual(['job1', 3, '2.50', 4], [display[0], display[3], display[4], display[6]])
+        self.assertEqual(['job1', 3, '2.50', 4], [display[0], display[3], display[4], display[7]])
         self.assertEqual([theme.COLOR_JOB_FOREGROUND] * len(display),
                          self._cells(item, qtpy.QtCore.Qt.ForegroundRole))
         background = self._cells(item, qtpy.QtCore.Qt.BackgroundRole)
@@ -288,12 +288,12 @@ class CueJobMonitorTreeTests(unittest.TestCase):
 
         self.assertIs(item, self.cue_job_monitor_tree._items['job1'])
         self.assertEqual(5, item.data(3, qtpy.QtCore.Qt.DisplayRole))
-        self.assertEqual([cuegui.Style.ColorTheme.COLOR_JOB_PAUSED_BACKGROUND] * 21,
+        self.assertEqual([cuegui.Style.ColorTheme.COLOR_JOB_PAUSED_BACKGROUND] * 23,
                          self._cells(item, qtpy.QtCore.Qt.BackgroundRole))
         self.assertIsInstance(
             item.data(cuegui.CueJobMonitorTree.COLUMN_COMMENT, qtpy.QtCore.Qt.DecorationRole),
             qtpy.QtGui.QIcon)
-        self.assertEqual(5, item.data(9, cuegui.ItemDelegate.BOOKING_ROLE)[0])
+        self.assertEqual(5, item.data(10, cuegui.ItemDelegate.BOOKING_ROLE)[0])
 
     def test_unchangedJobOnlyUpdatesAge(self):
         job = self._job(waiting_frames=1)
@@ -311,7 +311,7 @@ class CueJobMonitorTreeTests(unittest.TestCase):
         self.assertEqual('001:00', item.data(cuegui.CueJobMonitorTree.COLUMN_AGE,
                                              qtpy.QtCore.Qt.DisplayRole))
         # The job has been waiting without running frames for too long.
-        self.assertEqual([cuegui.Style.ColorTheme.COLOR_JOB_WITHOUT_PROCS] * 21,
+        self.assertEqual([cuegui.Style.ColorTheme.COLOR_JOB_WITHOUT_PROCS] * 23,
                          self._cells(item, qtpy.QtCore.Qt.BackgroundRole))
 
     def test_groupCellsAreBaked(self):
@@ -323,18 +323,57 @@ class CueJobMonitorTreeTests(unittest.TestCase):
                 ('root', self.show_name, theme.COLOR_SHOW_FOREGROUND, theme.COLOR_SHOW_BACKGROUND),
                 ('g1', 'g1', theme.COLOR_GROUP_FOREGROUND, theme.COLOR_GROUP_BACKGROUND)):
             item = items[itemId]
-            self.assertEqual([foreground] * 21, self._cells(item, qtpy.QtCore.Qt.ForegroundRole))
-            self.assertEqual([background] * 21, self._cells(item, qtpy.QtCore.Qt.BackgroundRole))
-            self.assertEqual([cuegui.CueJobMonitorTree.FONT_BOLD] * 21,
+            self.assertEqual([foreground] * 23, self._cells(item, qtpy.QtCore.Qt.ForegroundRole))
+            self.assertEqual([background] * 23, self._cells(item, qtpy.QtCore.Qt.BackgroundRole))
+            self.assertEqual([cuegui.CueJobMonitorTree.FONT_BOLD] * 23,
                              self._cells(item, qtpy.QtCore.Qt.FontRole))
             self.assertIsInstance(item.data(0, qtpy.QtCore.Qt.DecorationRole), qtpy.QtGui.QIcon)
             self.assertEqual(name, item.data(0, qtpy.QtCore.Qt.DisplayRole))
+
+    def test_slotCells(self):
+        now = int(time.time())
+        self._showJobs(
+            # Only slot layers.
+            opencue_proto.job_pb2.Job(
+                id='job1', name='job1', start_time=now, max_slots=-1,
+                job_stats=opencue_proto.job_pb2.JobStats(
+                    reserved_slots=2, slot_layers=1, total_layers=1)),
+            # Slot and core layers.
+            opencue_proto.job_pb2.Job(
+                id='job2', name='job2', start_time=now, max_slots=0,
+                job_stats=opencue_proto.job_pb2.JobStats(
+                    reserved_cores=1.5, slot_layers=1, total_layers=2)),
+            # Only core layers. A Cuebot that predates slot-based booking sends
+            # no slot layers, and no limit: not a 0 limit.
+            opencue_proto.job_pb2.Job(
+                id='job3', name='job3', start_time=now,
+                job_stats=opencue_proto.job_pb2.JobStats(total_layers=1)),
+            stats=opencue_proto.job_pb2.GroupStats(reserved_slots=2), max_slots=4)
+        tree = self.cue_job_monitor_tree
+        names = [info[cuegui.AbstractTreeWidget.COLUMN_NAME]
+                 for info in tree.getColumnInfo(cuegui.Constants.TYPE_JOB)]
+        columns = (names.index('Cores'), names.index('Slots'), names.index('Max Slots'))
+        self.assertEqual((names.index('Gpus') + 1, names.index('Max Gpus') + 1), columns[1:])
+
+        for itemId, cells in (('job1', ['-', '2', '']), ('job2', ['1.50', '0', 0]),
+                              ('job3', ['0.00', '-', '']), ('g1', ['0.00', '2', 4]),
+                              ('root', ['0.00', '0', ''])):
+            item = tree._items[itemId]
+            self.assertEqual(cells, [item.data(col, qtpy.QtCore.Qt.DisplayRole)
+                                     for col in columns])
+
+        # Jobs showing '-' sort below the ones that have reserved none.
+        items = [tree._items[itemId] for itemId in ('job1', 'job2', 'job3')]
+        for column, order in ((columns[0], ['job1', 'job3', 'job2']),
+                              (columns[1], ['job3', 'job2', 'job1'])):
+            tree.sortByColumn(column, qtpy.QtCore.Qt.AscendingOrder)
+            self.assertEqual(order, [item.rpcObject.data.id for item in sorted(items)])
 
     def test_bookingBarPaintsBakedData(self):
         self._showJobs(self._job(running_frames=3, waiting_frames=4, reserved_cores=3))
         tree = self.cue_job_monitor_tree
         item = tree._items['job1']
-        delegate = tree.itemDelegateForColumn(9)
+        delegate = tree.itemDelegateForColumn(10)
         self.assertIsInstance(delegate, cuegui.ItemDelegate.JobBookingBarDelegate)
         image = qtpy.QtGui.QImage(150, 20, qtpy.QtGui.QImage.Format_ARGB32)
         painter = qtpy.QtGui.QPainter(image)
@@ -343,7 +382,7 @@ class CueJobMonitorTreeTests(unittest.TestCase):
 
         try:
             with mock.patch.object(tree, 'itemFromIndex') as item_from_index_mock:
-                delegate.paint(painter, option, tree.indexFromItem(item, 9))
+                delegate.paint(painter, option, tree.indexFromItem(item, 10))
         finally:
             painter.end()
 
@@ -544,6 +583,55 @@ class CueJobMonitorTreeTests(unittest.TestCase):
         self.assertEqual(1, len(actions))
         actions[0].trigger()
         self.assertEqual([job], launched)
+
+    def __menuOnRightClick(self, *jobs):
+        """Opens the context menu on the jobs and returns its actions by text."""
+        shownMenus = []
+
+        class RecordingMenu(_NonBlockingMenu):  # pylint: disable=too-few-public-methods
+            """Records the menu instead of showing it."""
+            def exec_(self, *args):  # pylint: disable=arguments-differ,unused-argument
+                shownMenus.append(self)
+
+        with mock.patch('qtpy.QtWidgets.QMenu', new=RecordingMenu), \
+                mock.patch('cuegui.CueJobMonitorTree.plugin_loader.load_plugins',
+                           return_value=[]), \
+                mock.patch.object(self.cue_job_monitor_tree, 'selectedObjects',
+                                  return_value=list(jobs)):
+            self.cue_job_monitor_tree.contextMenuEvent(mock.Mock())
+        return {action.text(): action for action in shownMenus[-1].actions()}
+
+    @staticmethod
+    def __job(state=opencue_proto.job_pb2.PENDING, **stats):
+        return opencue.wrappers.job.Job(opencue_proto.job_pb2.Job(
+            name='job-name', state=state, job_stats=opencue_proto.job_pb2.JobStats(**stats)))
+
+    def test_contextMenuRetryUnsuccessfulForEatenFrames(self):
+        actions = self.__menuOnRightClick(self.__job(eaten_frames=1, running_frames=1))
+
+        self.assertTrue(actions['Retry unsuccessful frames'].isEnabled())
+        self.assertEqual('Retry the dead and eaten frames of the selected jobs',
+                         actions['Retry unsuccessful frames'].toolTip())
+        self.assertNotIn('Retry dead frames', actions)
+
+    def test_contextMenuRetryUnsuccessfulAndDeadForDeadFrames(self):
+        actions = self.__menuOnRightClick(self.__job(dead_frames=1))
+
+        self.assertTrue(actions['Retry unsuccessful frames'].isEnabled())
+        self.assertIn('Retry dead frames', actions)
+
+    def test_contextMenuNoRetryWithoutUnsuccessfulFrames(self):
+        actions = self.__menuOnRightClick(self.__job(running_frames=1))
+
+        self.assertNotIn('Retry unsuccessful frames', actions)
+        self.assertNotIn('Retry dead frames', actions)
+
+    @mock.patch('cuegui.Constants.FINISHED_JOBS_READONLY_FRAME', new=True)
+    def test_contextMenuRetryUnsuccessfulDisabledForReadonlyFinishedJob(self):
+        actions = self.__menuOnRightClick(
+            self.__job(state=opencue_proto.job_pb2.FINISHED, eaten_frames=1))
+
+        self.assertFalse(actions['Retry unsuccessful frames'].isEnabled())
 
 
 @mock.patch('opencue.cuebot.Cuebot.getStub', new=mock.Mock())

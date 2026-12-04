@@ -389,6 +389,22 @@ class RqCoreTests(unittest.TestCase):
         with self.assertRaises(rqd.rqexceptions.CoreReservationFailureException):
             self.rqcore.launchFrame(frame)
 
+    @mock.patch("rqd.rqcore.FrameAttendantThread")
+    def test_launchSlotFrameWithZeroCores(self, frameThreadMock):
+        self.rqcore.cores = opencue_proto.report_pb2.CoreDetail(
+            total_cores=100, idle_cores=0
+        )
+        self.machineMock.return_value.state = opencue_proto.host_pb2.UP
+        self.nimbyMock.return_value.locked = False
+        frame = opencue_proto.rqd_pb2.RunFrame(uid=22, num_cores=0, slots_required=1)
+        rqd.rqconstants.OVERRIDE_NIMBY = None
+
+        self.rqcore.launchFrame(frame)
+
+        frameThreadMock.return_value.start.assert_called()
+        self.assertEqual(0, self.rqcore.cores.idle_cores)
+        self.assertEqual(0, self.rqcore.cores.booked_cores)
+
     def test_launchFrameWithInsufficientCores(self):
         self.rqcore.cores = opencue_proto.report_pb2.CoreDetail(
             total_cores=100, idle_cores=5
@@ -884,6 +900,38 @@ class FrameAttendantThreadTests(pyfakefs.fake_filesystem_unittest.TestCase):
             hostname=mock.ANY,
             mem_reservation="1GB",
             mem_limit="2GB",
+            entrypoint=cmd_file
+        )
+
+        ### Test slot-based frame: it ignores memory, so its container gets no limits
+        runFrame = opencue_proto.rqd_pb2.RunFrame(
+            frame_id=frameId,
+            job_name=jobName,
+            frame_name=frameName,
+            uid=frameUid,
+            user_name=frameUsername,
+            log_dir=logDir,
+            children=children,
+            environment={"ENVVAR": "env_value"},
+            os="centos7",
+            num_cores=0,
+            slots_required=1)
+        frameInfo = rqd.rqnetwork.RunningFrame(rqCore, runFrame)
+
+        # when
+        attendantThread = rqd.rqcore.FrameAttendantThread(rqCore, runFrame, frameInfo)
+        attendantThread.start()
+        attendantThread.join()
+
+        # then
+        cmd_file = os.path.join(tempDir, 'rqd-cmd-%s-%s' % (runFrame.frame_id, currentTime))
+        rqCore.docker_agent.runContainer.assert_called_with(
+            image_key="centos7",
+            environment=mock.ANY,
+            working_dir=jobTempPath,
+            hostname=mock.ANY,
+            mem_reservation=None,
+            mem_limit=None,
             entrypoint=cmd_file
         )
 
