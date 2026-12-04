@@ -1788,12 +1788,12 @@ public class MaestroTests {
         c.folderMax = 8 * CORE;
         c.folderRunning = 7 * CORE;
         List<Maestro.BookableHost> hosts = Arrays.asList(freeHost(16 * CORE, 64 * GB, 0, 0));
-        assertEquals("limit", s.waitlistReason(c, hosts, c.folderRunning, Integer.MAX_VALUE, null,
-                new HashMap<>()));
+        assertEquals("limit", s.waitlistReason(c, hosts, hosts, c.folderRunning, Integer.MAX_VALUE,
+                null, new HashMap<>()));
         c.folderRunning = 6 * CORE;
         assertFalse("one core more of room and the folder no longer gates",
-                "limit".equals(s.waitlistReason(c, hosts, c.folderRunning, Integer.MAX_VALUE, null,
-                        new HashMap<>())));
+                "limit".equals(s.waitlistReason(c, hosts, hosts, c.folderRunning, Integer.MAX_VALUE,
+                        null, new HashMap<>())));
     }
 
     // ---- the split of a failed chunk ---------------------------------------
@@ -1977,6 +1977,399 @@ public class MaestroTests {
         assertTrue(msg, msg.contains("Job exceeded max folder resources"));
         assertEquals("RuntimeException: plain",
                 Maestro.rootCauseMessage(new RuntimeException("plain")));
+    }
+
+    // ---- reservation width gate -------------------------------------------
+
+    /** A host of {@code cores} whole cores and {@code memGb} GB running {@code procs} procs. */
+    private static Maestro.BookableHost gateHost(String id, int cores, long memGb, int procs,
+            int busyCores, long busyMemGb) {
+        Maestro.BookableHost h = host("alloc", "tags", "Linux", (cores - busyCores) * CORE,
+                (memGb - busyMemGb) * GB, 0, 0, cores * CORE, memGb * GB, 0, 0);
+        h.hostId = id;
+        h.hostName = id;
+        h.runningProcs = procs;
+        return h;
+    }
+
+    /** A host saturated by {@code procs} frames of {@code procCores} cores each. */
+    private static Maestro.BookableHost fullHost(String id, int cores, long memGb, int procCores) {
+        int procs = cores / procCores;
+        return gateHost(id, cores, memGb, procs, cores, memGb / 2);
+    }
+
+    private static Maestro.LayerCandidate gateLayer(String id, int cores, long memGb, int waiting) {
+        Maestro.LayerCandidate c = layer(cores * CORE, memGb * GB, 0, 0);
+        c.layerId = id;
+        c.jobId = "job-" + id;
+        c.waitingFrameCount = waiting;
+        c.folderMax = -1;
+        c.rssProven = true;
+        return c;
+    }
+
+    @Test
+    public void memPerCoreIsTheGroupsMemoryOverItsCores() {
+        // 32 cores / 128G and 256 cores / 1T are both 4G per core.
+        assertEquals(4 * GB,
+                Maestro.memPerWholeCoreKb(Arrays.asList(freeHost(32 * CORE, 128 * GB, 0, 0),
+                        freeHost(256 * CORE, 1024 * GB, 0, 0))));
+        // Mixed shapes: 320G over 32 cores.
+        assertEquals(10 * GB, Maestro.memPerWholeCoreKb(Arrays
+                .asList(freeHost(16 * CORE, 64 * GB, 0, 0), freeHost(16 * CORE, 256 * GB, 0, 0))));
+    }
+
+    @Test
+    public void widthIsTheWiderOfCoresAndMemoryInCoreEquivalents() {
+        double perCore = 4 * GB;
+        assertEquals("cores-bound", 48.0, Maestro.width(gateLayer("a", 48, 8, 1), perCore), 1e-9);
+        assertEquals("memory-bound", 16.0, Maestro.width(gateLayer("a", 1, 64, 1), perCore), 1e-9);
+        Maestro.LayerCandidate small = gateLayer("a", 1, 0, 1);
+        small.layerMemMin = 128 * 1024; // 128M
+        assertEquals("a small frame is one core wide", 1.0, Maestro.width(small, perCore), 1e-9);
+        assertEquals("no memory figure counts cores only", 1.0,
+                Maestro.width(gateLayer("a", 1, 64, 1), 0), 1e-9);
+    }
+
+    @Test
+    public void occupantWidthCountsOnlyHostsTheLayerFits() {
+        double perCore = 4 * GB;
+        Maestro.LayerCandidate wide = gateLayer("wide", 48, 8, 1);
+        List<Maestro.BookableHost> hosts = Arrays.asList(
+                // Too small for 48 cores: its 32 one-core procs are skipped.
+                fullHost("small", 32, 128, 1),
+                // Fits: 4 procs of 48 cores.
+                fullHost("big", 192, 768, 48),
+                // Fits, but runs nothing.
+                gateHost("empty", 256, 1024, 0, 0, 0));
+        assertEquals(48.0, Maestro.occupantWidth(wide, hosts, perCore), 1e-9);
+        assertNull("no procs on any fitting host", Maestro.occupantWidth(wide,
+                Arrays.asList(fullHost("small", 32, 128, 1), gateHost("empty", 256, 1024, 0, 0, 0)),
+                perCore));
+    }
+
+    @Test
+    public void occupantWidthSeesMemoryBoundOccupants() {
+        // Two 1-core frames using 64G each: 128G over 4G per core is 32 cores, 16 a proc.
+        Maestro.BookableHost h = gateHost("h", 64, 256, 2, 2, 128);
+        assertEquals(16.0, Maestro.occupantWidth(gateLayer("a", 1, 1, 1), Arrays.asList(h), 4 * GB),
+                1e-9);
+    }
+
+    @Test
+    public void occupantWidthHonoursPins() {
+        Maestro.LayerCandidate pinned = gateLayer("p", 4, 4, 1);
+        pinned.pinnedIds = new HashSet<>(Arrays.asList("mine"));
+        List<Maestro.BookableHost> hosts =
+                Arrays.asList(fullHost("mine", 32, 128, 8), fullHost("other", 32, 128, 1));
+        assertEquals(8.0, Maestro.occupantWidth(pinned, hosts, 4 * GB), 1e-9);
+    }
+
+    @Test
+    public void occupiedHostsFreezesOnlyHostsWithProcs() {
+        Maestro.BookableHost busy = fullHost("busy", 32, 128, 1);
+        List<Maestro.BookableHost> frozen =
+                Maestro.occupiedHosts(Arrays.asList(busy, gateHost("empty", 32, 128, 0, 0, 0)));
+        assertEquals(1, frozen.size());
+        busy.coresIdle = 16 * CORE; // a placement later this tick
+        assertEquals("the snapshot keeps the pre-placement idle", 0, frozen.get(0).coresIdle);
+    }
+
+    private static Double streamOf(List<Maestro.LayerCandidate> group, Maestro.LayerCandidate self,
+            double perCore) {
+        return Maestro.streamWidth(Maestro.streamSnapshot(group, perCore), self.layerId);
+    }
+
+    @Test
+    public void streamWidthIsTheWaitingWeightedMedian() {
+        double perCore = 4 * GB;
+        Maestro.LayerCandidate self = gateLayer("self", 48, 8, 1);
+        Maestro.LayerCandidate ones = gateLayer("ones", 1, 1, 100);
+        Maestro.LayerCandidate eights = gateLayer("eights", 8, 8, 10);
+        List<Maestro.LayerCandidate> group = Arrays.asList(self, ones, eights);
+        assertEquals(1.0, streamOf(group, self, perCore), 1e-9);
+        eights.waitingFrameCount = 1000;
+        assertEquals("the larger backlog sets the stream", 8.0, streamOf(group, self, perCore),
+                1e-9);
+    }
+
+    @Test
+    public void streamWidthLeavesOutTheJudgedLayer() {
+        Maestro.LayerCandidate self = gateLayer("self", 48, 8, 1_000_000);
+        Maestro.LayerCandidate ones = gateLayer("ones", 1, 1, 10);
+        assertEquals(1.0, streamOf(Arrays.asList(self, ones), self, 4 * GB), 1e-9);
+    }
+
+    @Test
+    public void streamWidthIsUndefinedWithNoOtherWaitingCandidate() {
+        Maestro.LayerCandidate self = gateLayer("self", 48, 8, 10);
+        Maestro.LayerCandidate drained = gateLayer("drained", 1, 1, 0);
+        assertNull(streamOf(Arrays.asList(self, drained), self, 4 * GB));
+        assertNull(streamOf(Collections.singletonList(self), self, 4 * GB));
+    }
+
+    @Test
+    public void wideEnoughFollowsTheBehaviourTable() {
+        double r = 4.0;
+        assertTrue("48 vs 1-core stream", Maestro.wideEnough(48, 1.0, 1.0, r));
+        assertTrue("24 vs 1-core stream", Maestro.wideEnough(24, 1.0, 1.0, r));
+        assertTrue("48 vs 8-core stream on 256-core hosts", Maestro.wideEnough(48, 8.0, 8.0, r));
+        assertTrue("1-core 64G vs 4G stream", Maestro.wideEnough(16, 1.0, null, r));
+        assertFalse("1-core 1G vs 128M stream", Maestro.wideEnough(1, 1.0 / 32, null, r));
+        assertFalse("32 vs 32", Maestro.wideEnough(32, 32.0, 32.0, r));
+        assertTrue("exactly at the ratio", Maestro.wideEnough(4, 1.0, 1.0, r));
+    }
+
+    @Test
+    public void wideEnoughFloorsTheCompetitorAtOneCore() {
+        for (int cores = 1; cores <= 3; cores++)
+            assertFalse(cores + " cores", Maestro.wideEnough(cores, 0.1, 0.1, 4.0));
+        assertTrue(Maestro.wideEnough(4, 0.1, 0.1, 4.0));
+    }
+
+    @Test
+    public void wideEnoughUsesTheSmallerDefinedCompetitor() {
+        assertFalse("no competitor", Maestro.wideEnough(1000, null, null, 4.0));
+        assertTrue("stream only", Maestro.wideEnough(8, 2.0, null, 4.0));
+        assertTrue("occupants only", Maestro.wideEnough(8, null, 2.0, 4.0));
+        assertTrue("the smaller wins", Maestro.wideEnough(8, 2.0, 48.0, 4.0));
+        assertTrue("the smaller wins", Maestro.wideEnough(8, 48.0, 2.0, 4.0));
+    }
+
+    @Test
+    public void debtAccruesOnlyForReasonsAReservationFixes() {
+        assertTrue(Maestro.debtAccrues("capacity"));
+        assertTrue(Maestro.debtAccrues("no fit"));
+        assertTrue(Maestro.debtAccrues("held"));
+        assertFalse(Maestro.debtAccrues("share"));
+        assertFalse(Maestro.debtAccrues("no license"));
+        assertFalse(Maestro.debtAccrues("limit"));
+        assertFalse(Maestro.debtAccrues("flowing"));
+        assertFalse(Maestro.debtAccrues(null));
+    }
+
+    @Test
+    public void theWidthRatioDefaultsToFourAndNeverDropsBelowOne() {
+        assertEquals(4.0, Maestro.reservationWidthRatio(new MockEnvironment()), 0);
+        assertEquals(6.0,
+                Maestro.reservationWidthRatio(
+                        new MockEnvironment().withProperty("maestro.reservation_width_ratio", "6")),
+                0);
+        assertEquals(1.0, Maestro.reservationWidthRatio(
+                new MockEnvironment().withProperty("maestro.reservation_width_ratio", "0.5")), 0);
+    }
+
+    // ---- reservation width gate: one group's tick -------------------------
+
+    /** Ticks one group through dispatchGroupWithScoring and keeps the reservation requests. */
+    private static final class GateTick {
+        final Maestro s = new Maestro();
+        final List<Maestro.ReservationRequest> reqs = new ArrayList<>();
+        final Map<String, Maestro.LimitBudget> limitBudgets = new HashMap<>();
+        final Map<String, Set<String>> limitSeats = new HashMap<>();
+
+        GateTick() throws Exception {
+            set(s, "env", new MockEnvironment());
+            set(s, "lastTickStats", new MaestroMetrics.TickStats());
+        }
+
+        /** Give the layer a debt that crosses the 5-minute threshold on this tick. */
+        GateTick pastThreshold(String layerId) throws Exception {
+            map(s, "blockedDebtMs").put(layerId, 300_000L);
+            map(s, "lastSeenMs").put(layerId, System.currentTimeMillis() - 1000);
+            return this;
+        }
+
+        long debt(String layerId) throws Exception {
+            return (Long) map(s, "blockedDebtMs").get(layerId);
+        }
+
+        boolean requested(String layerId) {
+            return reqs.stream().anyMatch(r -> r.candidate.layerId.equals(layerId));
+        }
+
+        /** One tick of the group: idle hosts are those with any idle core. */
+        void run(List<Maestro.BookableHost> fullHosts, Maestro.LayerCandidate... layers) {
+            List<Maestro.BookableHost> idle = new ArrayList<>();
+            for (Maestro.BookableHost h : fullHosts)
+                if (h.coresIdle >= CORE)
+                    idle.add(h);
+            s.dispatchGroupWithScoring(idle, fullHosts, new ArrayList<>(Arrays.asList(layers)),
+                    new HashSet<>(), "alloc", new HashMap<>(), new HashMap<>(), new HashMap<>(),
+                    reqs, new HashMap<>(), new HashMap<>(), limitBudgets, new HashMap<>(),
+                    limitSeats);
+        }
+    }
+
+    /** 20 x 32-core and 4 x 256-core hosts at 4G per core, saturated by 1-core frames. */
+    private static List<Maestro.BookableHost> mixedFarm() {
+        List<Maestro.BookableHost> hosts = new ArrayList<>();
+        for (int i = 0; i < 20; i++)
+            hosts.add(fullHost("small" + i, 32, 128, 1));
+        for (int i = 0; i < 4; i++)
+            hosts.add(fullHost("big" + i, 256, 1024, 1));
+        return hosts;
+    }
+
+    @Test
+    public void aWideLayerOnAMixedFarmReservesOnceItsDebtCrosses() throws Exception {
+        GateTick tick = new GateTick().pastThreshold("wide");
+        List<Maestro.BookableHost> farm = mixedFarm();
+        tick.run(farm, gateLayer("stream", 1, 4, 10_000), gateLayer("wide", 48, 8, 10));
+        assertTrue("the 48-core layer requests", tick.requested("wide"));
+        assertFalse("the stream never does", tick.requested("stream"));
+
+        tick.s.grantReservations(tick.reqs);
+        Map<String, Object> reservations = map(tick.s, "reservations");
+        assertFalse("it is granted hosts", reservations.isEmpty());
+        for (Map.Entry<String, Object> e : reservations.entrySet()) {
+            assertTrue("only a host that fits 48 cores", e.getKey().startsWith("big"));
+            assertEquals("wide", ((Maestro.Reservation) e.getValue()).layerId);
+        }
+    }
+
+    @Test
+    public void narrowLayersNeverRequestEvenPastTheThreshold() throws Exception {
+        GateTick tick = new GateTick().pastThreshold("one").pastThreshold("two");
+        tick.run(mixedFarm(), gateLayer("one", 1, 4, 10_000), gateLayer("two", 2, 8, 10_000));
+        assertTrue("no requests: " + tick.reqs.size(), tick.reqs.isEmpty());
+        assertTrue("they still carry debt", tick.debt("one") > 300_000L);
+    }
+
+    @Test
+    public void aWideLayerWithTheLargestBacklogStillQualifies() throws Exception {
+        // The fitting hosts run the wide layer's own 48-core frames, so only the
+        // stream keeps it wide; were its own backlog counted, the stream would be 48.
+        List<Maestro.BookableHost> farm = new ArrayList<>();
+        for (int i = 0; i < 4; i++)
+            farm.add(fullHost("big" + i, 192, 768, 48));
+        GateTick tick = new GateTick().pastThreshold("wide");
+        tick.run(farm, gateLayer("stream", 1, 4, 100), gateLayer("wide", 48, 8, 1_000_000));
+        assertTrue(tick.requested("wide"));
+    }
+
+    @Test
+    public void aSeatHeldWideLayerAccruesNoDebtAndMakesNoRequest() throws Exception {
+        List<Maestro.BookableHost> farm = mixedFarm();
+        // One free host fits it, but the HOST limit's only seat is taken elsewhere.
+        farm.add(gateHost("free", 256, 1024, 0, 0, 0));
+        Maestro.LayerCandidate wide = gateLayer("wide", 48, 8, 10);
+        wide.limitIds = Collections.singletonList("lic");
+        GateTick tick = new GateTick();
+        tick.limitBudgets.put("lic", new Maestro.LimitBudget("lic", "lic", true, 0, 1,
+                new HashSet<>(Collections.singletonList("elsewhere"))));
+        map(tick.s, "lastSeenMs").put("wide", System.currentTimeMillis() - 1000);
+        tick.run(farm, wide);
+        assertEquals("no debt while seat-held", 0L, tick.debt("wide"));
+        assertFalse(tick.requested("wide"));
+    }
+
+    @Test
+    public void aSeatHeldLayerSpendsTheDebtItHad() throws Exception {
+        List<Maestro.BookableHost> farm = mixedFarm();
+        farm.add(gateHost("free", 256, 1024, 0, 0, 0));
+        Maestro.LayerCandidate wide = gateLayer("wide", 48, 8, 10);
+        wide.limitIds = Collections.singletonList("lic");
+        GateTick tick = new GateTick().pastThreshold("wide");
+        tick.limitBudgets.put("lic", new Maestro.LimitBudget("lic", "lic", true, 0, 1,
+                new HashSet<>(Collections.singletonList("elsewhere"))));
+        tick.run(farm, wide);
+        assertTrue("debt decays", tick.debt("wide") < 300_000L);
+        assertFalse(tick.requested("wide"));
+    }
+
+    @Test
+    public void aLayerHoldingReservationsKeepsRequestingPastTheGate() throws Exception {
+        // Its own 48-core frames now fill the hosts and nothing else waits, so
+        // the gate alone would turn it away.
+        List<Maestro.BookableHost> farm = new ArrayList<>();
+        for (int i = 0; i < 4; i++)
+            farm.add(fullHost("big" + i, 192, 768, 48));
+        Maestro.LayerCandidate wide = gateLayer("wide", 48, 8, 10);
+        assertFalse(Maestro.wideEnough(Maestro.width(wide, 4 * GB), null,
+                Maestro.occupantWidth(wide, farm, 4 * GB), 4.0));
+        GateTick tick = new GateTick();
+        map(tick.s, "reservations").put("big0", new Maestro.Reservation("wide", 100, 48 * CORE));
+        tick.run(farm, wide);
+        assertTrue(tick.requested("wide"));
+    }
+
+    @Test
+    public void theStreamIsTakenBeforePlacement() throws Exception {
+        // Two 32-core hosts each run three 8-core frames and have 8 cores idle. The
+        // one-core stream books all 16 of its frames this tick; it must still count
+        // as the 16-core layer's competitor, or only the 8-core occupants would.
+        List<Maestro.BookableHost> farm =
+                Arrays.asList(gateHost("a", 32, 128, 3, 24, 32), gateHost("b", 32, 128, 3, 24, 32));
+        Maestro.LayerCandidate ones = gateLayer("ones", 1, 1, 16);
+        GateTick tick = new GateTick().pastThreshold("wide");
+        tick.run(farm, ones, gateLayer("wide", 16, 8, 10));
+        assertEquals("the stream placed every frame", 0, ones.waitingFrameCount);
+        assertTrue(tick.requested("wide"));
+    }
+
+    /** A HOST limit whose seats are all taken, by {@code holders}. */
+    private static Maestro.LimitBudget fullSeats(String... holders) {
+        return new Maestro.LimitBudget("lic", "lic", true, 0, holders.length,
+                new HashSet<>(Arrays.asList(holders)));
+    }
+
+    private static Maestro.LayerCandidate seatLayer() {
+        Maestro.LayerCandidate wide = gateLayer("wide", 48, 8, 10);
+        wide.limitIds = Collections.singletonList("lic");
+        return wide;
+    }
+
+    @Test
+    public void aWideLayerWithNoSeatOnAnyBusyHostIsNoLicense() throws Exception {
+        GateTick tick = new GateTick().pastThreshold("wide");
+        tick.limitBudgets.put("lic", fullSeats("elsewhere"));
+        tick.run(mixedFarm(), seatLayer());
+        assertEquals("no license", map(tick.s, "waitReasonByLayer").get("wide"));
+        assertTrue("debt decays", tick.debt("wide") < 300_000L);
+        assertFalse(tick.requested("wide"));
+    }
+
+    @Test
+    public void aSeatHeldByABusyFittingHostStillQualifies() throws Exception {
+        GateTick tick = new GateTick().pastThreshold("wide");
+        tick.limitBudgets.put("lic", fullSeats("big0", "big1"));
+        tick.run(mixedFarm(), seatLayer());
+        assertEquals("capacity", map(tick.s, "waitReasonByLayer").get("wide"));
+        assertTrue(tick.requested("wide"));
+    }
+
+    @Test
+    public void anIdleSeatlessHostDoesNotMaskABusySeatedOne() throws Exception {
+        // "free" fits the layer right now but can't give it a seat; busy big0 holds the seat
+        // and frees for it once drained, so the layer is waiting on capacity, not a license.
+        List<Maestro.BookableHost> farm = mixedFarm();
+        farm.add(gateHost("free", 256, 1024, 0, 0, 0));
+        GateTick tick = new GateTick().pastThreshold("wide");
+        tick.limitBudgets.put("lic", fullSeats("big0"));
+        tick.run(farm, seatLayer());
+        assertEquals("capacity", map(tick.s, "waitReasonByLayer").get("wide"));
+        assertTrue("debt accrues", tick.debt("wide") > 300_000L);
+        assertTrue(tick.requested("wide"));
+        for (Maestro.BookableHost h : tick.reqs.get(0).fullHosts)
+            assertEquals("only the seated host is offered", "big0", h.hostId);
+    }
+
+    @Test
+    public void reservationTargetsSkipHostsWithoutASeat() throws Exception {
+        GateTick tick = new GateTick().pastThreshold("wide");
+        tick.limitBudgets.put("lic", fullSeats("big0", "big1"));
+        tick.run(mixedFarm(), seatLayer());
+        Set<String> offered = new HashSet<>();
+        for (Maestro.BookableHost h : tick.reqs.get(0).fullHosts)
+            offered.add(h.hostId);
+        assertEquals(new HashSet<>(Arrays.asList("big0", "big1")), offered);
+
+        tick.s.grantReservations(tick.reqs);
+        Map<String, Object> reservations = map(tick.s, "reservations");
+        assertFalse(reservations.isEmpty());
+        for (String hostId : reservations.keySet())
+            assertTrue(hostId, offered.contains(hostId));
     }
 
 }

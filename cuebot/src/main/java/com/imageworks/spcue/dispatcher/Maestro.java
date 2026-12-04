@@ -332,16 +332,18 @@ public class Maestro {
     // Capacity gate: reservations hold at most this fraction of the hosts that fit a given layer.
     private volatile double reservationMaxFraction = 0.5;
 
-    // Width gate (always on): a layer may reserve only if its per-frame cores are at least this
-    // fraction of the largest host in its group.
-    private static final double RESERVATION_MIN_HOST_FRACTION = 0.5;
+    // Width gate: a layer may reserve only if its frame width, in core-equivalents, is at least
+    // this many times its smallest competitor's (see wideEnough). Property
+    // maestro.reservation_width_ratio, never below 1.
+    private volatile double reservationWidthRatio = 4.0;
 
     // EASY backfill: let a lower-priority frame run on a reserved host's free cores, but only if it
     // finishes before the host frees enough for the reserving layer, so the reservation is
     // undelayed.
     private volatile boolean backfillEnabled = true;
 
-    // Per-layer leaky bucket of net blocked time (ms): grows while blocked, decays while placing.
+    // Per-layer leaky bucket of net blocked time (ms): grows while blocked for a reason a
+    // reservation can fix (debtAccrues), decays on every other tick.
     // A layer qualifies to reserve once its debt reaches reservationBlockMs.
     private final Map<String, Long> blockedDebtMs = new HashMap<>();
     // Per-layer last-seen tick time, for the inter-tick delta that feeds blockedDebtMs.
@@ -465,6 +467,7 @@ public class Maestro {
                 1000L * env.getProperty("maestro.reservation_block_seconds", Integer.class, 300);
         reservationMaxFraction =
                 env.getProperty("maestro.reservation_max_fraction", Double.class, 0.5);
+        reservationWidthRatio = reservationWidthRatio(env);
         backfillEnabled = env.getProperty("maestro.backfill_enabled", Boolean.class, true);
         localityEnabled = env.getProperty("maestro.locality_enabled", Boolean.class, true);
         localityBonus = env.getProperty("maestro.locality_bonus", Double.class, 8.0);
@@ -948,7 +951,7 @@ public class Maestro {
      * low-priority wide job is not starved by a higher-priority stream. Requests not granted draw
      * again next tick.
      */
-    private void grantReservations(List<ReservationRequest> reservationReqs) {
+    /* package for tests */ void grantReservations(List<ReservationRequest> reservationReqs) {
         int reservationMaxGrantees =
                 env.getProperty("maestro.reservation_max_grantees", Integer.class, 8);
         sortByPriorityLottery(reservationReqs);
@@ -1829,7 +1832,8 @@ public class Maestro {
     /**
      * The group's own memory-per-core in KB (whole cores), the self-derived sizing metric: total
      * bookable memory over total cores of the group's hosts. On a 3.5G-per-core farm an 18G layer
-     * sizes to 5 cores; buy different machines and the figure follows, with no configuration.
+     * sizes to 5 cores; buy different machines and the figure follows, with no configuration. Also
+     * the core-equivalent of the reservation width gate ({@link #width}).
      */
     static long memPerWholeCoreKb(List<BookableHost> hosts) {
         long mem = 0;
@@ -2882,24 +2886,24 @@ public class Maestro {
      * judged against the end-of-tick caps. Each candidate's layer is added to seenLayerIds so the
      * end-of-tick sweep keeps its reservation state.
      */
-    private int dispatchGroupWithScoring(List<BookableHost> hosts, List<BookableHost> fullHosts,
-            List<LayerCandidate> candidates, Set<String> seenLayerIds, String groupAllocId,
-            Map<String, Integer> jobCoresUsed, Map<String, Integer> showCoresUsed,
-            Map<String, Integer> folderUsed, List<ReservationRequest> reservationReqs,
-            Map<String, Integer> tReadyByHost, Map<String, Set<String>> hostLayerAffinity,
-            Map<String, LimitBudget> limitBudgets, Map<String, Integer> limitUsed,
-            Map<String, Set<String>> limitSeats) {
+    /* package for tests */ int dispatchGroupWithScoring(List<BookableHost> hosts,
+            List<BookableHost> fullHosts, List<LayerCandidate> candidates, Set<String> seenLayerIds,
+            String groupAllocId, Map<String, Integer> jobCoresUsed,
+            Map<String, Integer> showCoresUsed, Map<String, Integer> folderUsed,
+            List<ReservationRequest> reservationReqs, Map<String, Integer> tReadyByHost,
+            Map<String, Set<String>> hostLayerAffinity, Map<String, LimitBudget> limitBudgets,
+            Map<String, Integer> limitUsed, Map<String, Set<String>> limitSeats) {
         int dispatched = 0;
-        // Largest host in this group, for the reservation width gate below: a
-        // layer may reserve only if its per-frame cores are a big enough fraction
-        // of this. Uses fullHosts (idle + busy) so the bar reflects the class's
-        // real top-end capacity, not just what happens to be idle this tick.
-        int maxGroupHostCores = 0;
-        for (BookableHost host : fullHosts) {
-            if (host.coresTotal > maxGroupHostCores)
-                maxGroupHostCores = host.coresTotal;
-        }
+        // Inputs of the reservation width gate, taken before placement changes the hosts.
+        double memPerCoreKb = 0;
+        List<BookableHost> occupiedHosts = Collections.emptyList();
+        List<StreamEntry> stream = Collections.emptyList();
         takeTickWideRemainder(candidates, plannedFramesByLayer, seenLayerIds);
+        if (reservationsEnabled) {
+            memPerCoreKb = memPerWholeCoreKb(fullHosts);
+            occupiedHosts = occupiedHosts(fullHosts);
+            stream = streamSnapshot(candidates, memPerCoreKb);
+        }
         stampDrawWeights(candidates);
         for (LayerCandidate candidate : candidates)
             candidate.showKey = subKey(candidate.showId, groupAllocId);
@@ -2977,12 +2981,15 @@ public class Maestro {
             // is bucketed by the same precedence the why-not trace uses. Last outcome wins when a
             // layer appears in several groups; a layer that books its whole backlog away drops
             // off the waitlist.
+            List<BookableHost> usableHosts =
+                    candidate.pinnedHosts != null ? candidate.pinnedHosts : fullHosts;
+            String reason = null;
             if (candidate.waitingFrameCount > 0) {
-                waitReasonByLayer.put(candidate.layerId,
-                        placed ? "flowing"
-                                : waitlistReason(candidate,
-                                        candidate.pinnedIdle != null ? candidate.pinnedIdle : hosts,
-                                        folderInUse, limitUsable, limitSeatPools, limitSeats));
+                reason = placed ? "flowing"
+                        : waitlistReason(candidate,
+                                candidate.pinnedIdle != null ? candidate.pinnedIdle : hosts,
+                                usableHosts, folderInUse, limitUsable, limitSeatPools, limitSeats);
+                waitReasonByLayer.put(candidate.layerId, reason);
                 waitFramesByLayer.put(candidate.layerId, candidate.waitingFrameCount);
             } else if (placed) {
                 waitReasonByLayer.remove(candidate.layerId);
@@ -2990,10 +2997,10 @@ public class Maestro {
             }
 
             if (reservationsEnabled) {
-                // Blocked = waiting frames, not capped, placed nothing. A layer
-                // at its seat cap counts as capped, not blocked: reserving new
-                // hosts could never help it, so it must not accrue debt.
-                boolean blocked = !capped && !placed && candidate.waitingFrameCount > 0;
+                // Blocked = waiting frames, placed nothing, and held for a reason a reservation
+                // can fix (debtAccrues). A capped, seat-held or share-held layer decays instead:
+                // reserving new hosts could never help it.
+                boolean blocked = !placed && candidate.waitingFrameCount > 0 && debtAccrues(reason);
                 long now = System.currentTimeMillis();
                 long dt = now - lastSeenMs.getOrDefault(candidate.layerId, now);
                 lastSeenMs.put(candidate.layerId, now);
@@ -3003,27 +3010,35 @@ public class Maestro {
 
                 // Request a reservation if the layer already holds some (keep
                 // maintaining them until the job drains) or it newly qualifies:
-                // blocked past the threshold and wide enough. The width gate
-                // keeps the small-frame stream out of the wide-job budget.
-                boolean wideEnough = maxGroupHostCores > 0
-                        && candidate.layerCoresMin >= RESERVATION_MIN_HOST_FRACTION
-                                * maxGroupHostCores;
-                boolean qualified = blocked && debt >= reservationBlockMs && wideEnough;
+                // blocked past the threshold and wide against its competitors. The
+                // gate runs only for the few layers that reach it.
                 boolean holdsResv = layerHoldsReservation(candidate.layerId);
-                if (holdsResv || qualified) {
-                    reservationReqs.add(new ReservationRequest(candidate,
-                            candidate.pinnedHosts != null ? candidate.pinnedHosts : fullHosts));
+                double width = width(candidate, memPerCoreKb);
+                Double streamW = null;
+                Double occupant = null;
+                boolean wide = false;
+                if (!holdsResv && blocked && debt >= reservationBlockMs) {
+                    streamW = streamWidth(stream, candidate.layerId);
+                    occupant = occupantWidth(candidate, occupiedHosts, memPerCoreKb);
+                    wide = wideEnough(width, streamW, occupant, reservationWidthRatio);
                 }
-                // Trace reservation decisions for every candidate so we can
-                // see why wide-job layers never accumulate enough debt.
+                // A layer bound to HOST limits reserves only hosts it can get a seat on. A held
+                // host is never released for losing its seat: seats come and go, and releasing
+                // on them would thrash.
+                if (holdsResv || wide) {
+                    reservationReqs.add(new ReservationRequest(candidate, limitSeatPools == null
+                            ? usableHosts
+                            : seatedHosts(candidate, usableHosts, limitSeatPools, limitSeats)));
+                }
                 if (logger.isDebugEnabled()) {
                     logger.debug("Maestro resv-candidate: layer=" + candidate.layerId + " coresMin="
                             + candidate.layerCoresMin + " waiting=" + candidate.waitingFrameCount
-                            + " capped=" + capped + " placed=" + placed + " blocked=" + blocked
-                            + " debt=" + debt + "ms threshold=" + reservationBlockMs + "ms"
-                            + " wide=" + wideEnough + " (coresMin=" + candidate.layerCoresMin
-                            + " gate=" + (RESERVATION_MIN_HOST_FRACTION * maxGroupHostCores) + ")"
-                            + " holds=" + holdsResv + " qualifies=" + (holdsResv || qualified));
+                            + " capped=" + capped + " placed=" + placed + " reason=" + reason
+                            + " blocked=" + blocked + " debt=" + debt + "ms threshold="
+                            + reservationBlockMs + "ms wide=" + wide + " width="
+                            + String.format("%.2f", width) + " stream=" + streamW + " occupant="
+                            + occupant + " ratio=" + reservationWidthRatio + " holds=" + holdsResv
+                            + " qualifies=" + (holdsResv || wide));
                 }
             }
         }
@@ -3972,6 +3987,21 @@ public class Maestro {
     }
 
     /**
+     * The hosts candidate can ever fit that can also give it a seat in each of its HOST limits (see
+     * {@link #limitSeatsAllow}): those already holding the seat, or any host while seats remain.
+     */
+    static List<BookableHost> seatedHosts(LayerCandidate candidate, List<BookableHost> hosts,
+            List<LimitBudget> limitSeatPools, Map<String, Set<String>> limitSeats) {
+        List<BookableHost> seated = new ArrayList<>();
+        for (BookableHost host : hosts) {
+            if (hostCanEverFit(candidate, host)
+                    && limitSeatsAllow(limitSeatPools, limitSeats, host))
+                seated.add(host);
+        }
+        return seated;
+    }
+
+    /**
      * The waitlist bucket for an unplaced candidate that still has waiting frames, by the same
      * precedence as the why-not trace: a job / show / folder cap is {@code limit}; an exhausted
      * FRAME-limit budget is {@code no license}; a fitting host reserved for someone else is
@@ -3979,11 +4009,17 @@ public class Maestro {
      * {@code share}. The remaining fit failures split in two: {@code capacity} when the group's
      * idle cores together cannot cover even one frame (the farm is simply full, nothing is wrong),
      * and {@code no fit} when idle cores exist but none fits (slivers too small for a wide frame,
-     * or memory / gpu short): the shape mismatch worth investigating.
+     * or memory / gpu short): the shape mismatch worth investigating. A layer bound to HOST limits
+     * is {@code no license} when none of the hosts it can ever fit, busy ones included, can give it
+     * a seat: freed cores could never help it. Otherwise its fit is judged only on the idle hosts
+     * that can give it a seat.
+     *
+     * {@code hosts} are the idle hosts it could place on this tick; {@code fullHosts} every host it
+     * may use, idle or busy.
      */
-    String waitlistReason(LayerCandidate candidate, List<BookableHost> hosts, int folderInUse,
-            int limitUsable, List<LimitBudget> limitSeatPools,
-            Map<String, Set<String>> limitSeats) {
+    String waitlistReason(LayerCandidate candidate, List<BookableHost> hosts,
+            List<BookableHost> fullHosts, int folderInUse, int limitUsable,
+            List<LimitBudget> limitSeatPools, Map<String, Set<String>> limitSeats) {
         if (candidate.jobCoresInUse + candidate.layerCoresMin > candidate.jobMaxCores
                 || candidate.showCoresInUse + candidate.layerCoresMin > candidate.showBurstCores
                 || (candidate.folderMax >= 0
@@ -3991,6 +4027,13 @@ public class Maestro {
             return "limit";
         if (limitUsable <= 0)
             return "no license";
+        if (limitSeatPools != null) {
+            if (seatedHosts(candidate, fullHosts, limitSeatPools, limitSeats).isEmpty())
+                return "no license";
+            // Judge fit only on idle hosts it can get a seat on: an idle seatless host must not
+            // mask a busy one that holds the seat and frees for it once drained.
+            hosts = seatedHosts(candidate, hosts, limitSeatPools, limitSeats);
+        }
         String fit = classifyFragmentation(candidate, hosts);
         if ("fit".equals(fit))
             fit = fitGateReason(candidate, hosts, limitSeatPools, limitSeats);
@@ -4005,6 +4048,157 @@ public class Maestro {
             return idleSum < candidate.layerCoresMin ? "capacity" : "no fit";
         }
         return "no fit";
+    }
+
+    /**
+     * maestro.reservation_width_ratio, clamped to at least 1 with a warning: below 1 a layer would
+     * count as wide against competitors wider than itself.
+     */
+    static double reservationWidthRatio(Environment env) {
+        double ratio = env.getProperty("maestro.reservation_width_ratio", Double.class, 4.0);
+        if (ratio < 1.0) {
+            logger.warn(
+                    "Maestro: maestro.reservation_width_ratio=" + ratio + " is below 1; using 1");
+            return 1.0;
+        }
+        return ratio;
+    }
+
+    /**
+     * Whether a waitlist reason is one a reservation can fix, so the layer's blocked debt grows:
+     * {@code capacity} and {@code no fit} (no host has room for a frame) and {@code held} (the
+     * fitting hosts are reserved for others; a reservation of its own targets a free host). Every
+     * other reason, and a placed or idle layer, decays the debt.
+     */
+    static boolean debtAccrues(String waitlistReason) {
+        return "capacity".equals(waitlistReason) || "no fit".equals(waitlistReason)
+                || "held".equals(waitlistReason);
+    }
+
+    /**
+     * A frame's width in core-equivalents: the larger of its whole cores and its memory over the
+     * group's memory per whole core (KB, see {@link #memPerWholeCoreKb}). Memory is ignored when
+     * memPerCoreKb is not positive.
+     */
+    static double width(LayerCandidate candidate, double memPerCoreKb) {
+        double cores = candidate.layerCoresMin / (double) CORE_POINTS_PER_CORE;
+        double mem = memPerCoreKb > 0 ? candidate.layerMemMin / memPerCoreKb : 0;
+        return Math.max(cores, mem);
+    }
+
+    /**
+     * Copies of the hosts running at least one proc, frozen before placement decrements their idle
+     * counts, for {@link #occupantWidth}.
+     */
+    static List<BookableHost> occupiedHosts(List<BookableHost> fullHosts) {
+        List<BookableHost> occupied = new ArrayList<>();
+        for (BookableHost host : fullHosts) {
+            if (host.runningProcs <= 0)
+                continue;
+            BookableHost copy = new BookableHost();
+            copy.hostId = host.hostId;
+            copy.coresTotal = host.coresTotal;
+            copy.coresIdle = host.coresIdle;
+            copy.memTotal = host.memTotal;
+            copy.memIdle = host.memIdle;
+            copy.gpusTotal = host.gpusTotal;
+            copy.gpuMemTotal = host.gpuMemTotal;
+            copy.runningProcs = host.runningProcs;
+            occupied.add(copy);
+        }
+        return occupied;
+    }
+
+    /**
+     * The mean width, in core-equivalents, of the frames running on the hosts candidate can ever
+     * fit (and, when pinned, is pinned to): their busy cores or busy memory over their procs,
+     * whichever is wider. Null when those hosts run no procs.
+     */
+    static Double occupantWidth(LayerCandidate candidate, List<BookableHost> fullHosts,
+            double memPerCoreKb) {
+        long busyCores = 0;
+        long busyMemKb = 0;
+        long procs = 0;
+        for (BookableHost host : fullHosts) {
+            if (host.runningProcs <= 0 || !hostCanEverFit(candidate, host)
+                    || !pinsAllow(candidate, host))
+                continue;
+            busyCores += Math.max(0, host.coresTotal - host.coresIdle);
+            busyMemKb += Math.max(0, host.memTotal - host.memIdle);
+            procs += host.runningProcs;
+        }
+        if (procs == 0)
+            return null;
+        double cores = busyCores / (double) CORE_POINTS_PER_CORE;
+        double mem = memPerCoreKb > 0 ? busyMemKb / memPerCoreKb : 0;
+        return Math.max(cores, mem) / procs;
+    }
+
+    /** One waiting layer of a group's stream, as it stood before the tick's placements. */
+    static final class StreamEntry {
+        final String layerId;
+        final double width;
+        final int waiting;
+
+        StreamEntry(String layerId, double width, int waiting) {
+            this.layerId = layerId;
+            this.width = width;
+            this.waiting = waiting;
+        }
+    }
+
+    /**
+     * The group's candidates with waiting frames, as {@link StreamEntry}s sorted by width, taken
+     * before placement so frames booked this tick still count as competitors.
+     */
+    static List<StreamEntry> streamSnapshot(List<LayerCandidate> candidates, double memPerCoreKb) {
+        List<StreamEntry> stream = new ArrayList<>();
+        for (LayerCandidate candidate : candidates) {
+            if (candidate.waitingFrameCount > 0)
+                stream.add(new StreamEntry(candidate.layerId, width(candidate, memPerCoreKb),
+                        candidate.waitingFrameCount));
+        }
+        stream.sort(Comparator.comparingDouble(entry -> entry.width));
+        return stream;
+    }
+
+    /**
+     * The waiting-frame-weighted median width, in core-equivalents, of the stream (see
+     * {@link #streamSnapshot}) without the layer being judged: what competes with it for freed
+     * cores. The judged layer is left out so its own backlog cannot set its competitor. Null when
+     * no other layer waits.
+     */
+    static Double streamWidth(List<StreamEntry> stream, String selfLayerId) {
+        long total = 0;
+        for (StreamEntry entry : stream) {
+            if (!entry.layerId.equals(selfLayerId))
+                total += entry.waiting;
+        }
+        if (total == 0)
+            return null;
+        long seen = 0;
+        for (StreamEntry entry : stream) {
+            if (entry.layerId.equals(selfLayerId))
+                continue;
+            seen += entry.waiting;
+            if (2 * seen >= total)
+                return entry.width;
+        }
+        return null;
+    }
+
+    /**
+     * The reservation width gate: whether a frame of {@code width} core-equivalents is at least
+     * {@code ratio} times its smallest competitor, the narrower of the waiting stream and the
+     * running occupants (either may be null, undefined), floored at one core-equivalent. With no
+     * competitor at all cores pile up on their own, so no layer is wide.
+     */
+    static boolean wideEnough(double width, Double stream, Double occupant, double ratio) {
+        if (stream == null && occupant == null)
+            return false;
+        double competitor = Math.min(stream != null ? stream : Double.POSITIVE_INFINITY,
+                occupant != null ? occupant : Double.POSITIVE_INFINITY);
+        return width >= ratio * Math.max(1.0, competitor);
     }
 
     /**
