@@ -50,6 +50,9 @@ type GitHub struct {
 	URL         string    `yaml:"url"`
 	App         GitHubApp `yaml:"app"`
 	RunnerGroup string    `yaml:"runnerGroup"`
+	// CAFile is an optional PEM bundle of extra CAs trusted for GitHub, on top
+	// of the system roots.
+	CAFile string `yaml:"caFile"`
 }
 
 // GitHubApp holds the GitHub App credentials used to manage runners.
@@ -185,6 +188,9 @@ func (c *Config) Validate() error {
 	}
 	if c.GitHub.RunnerGroup == "" {
 		fail("github.runnerGroup: required")
+	}
+	if c.GitHub.CAFile != "" && strings.TrimSpace(c.GitHub.CAFile) == "" {
+		fail("github.caFile: must be a path when set")
 	}
 
 	if len(c.Cuebot.Hosts) == 0 {

@@ -170,6 +170,7 @@ func TestValidate(t *testing.T) {
 		{"installation id", func(c *Config) { c.GitHub.App.InstallationID = 0 }, "github.app.installationID"},
 		{"private key", func(c *Config) { c.GitHub.App.PrivateKeyFile = "" }, "github.app.privateKeyFile"},
 		{"runner group", func(c *Config) { c.GitHub.RunnerGroup = "" }, "github.runnerGroup"},
+		{"blank CA file", func(c *Config) { c.GitHub.CAFile = " " }, "github.caFile"},
 		{"no hosts", func(c *Config) { c.Cuebot.Hosts = nil }, "cuebot.hosts"},
 		{"host no port", func(c *Config) { c.Cuebot.Hosts = []string{"cuebot"} }, "cuebot.hosts[0]"},
 		{"host empty", func(c *Config) { c.Cuebot.Hosts = []string{":8443"} }, "cuebot.hosts[0]"},

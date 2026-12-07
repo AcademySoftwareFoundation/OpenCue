@@ -7,6 +7,7 @@ github:
     installationID: 123456
     privateKeyFile: /run/secrets/gha-app.pem
   runnerGroup: farm-ci
+  # caFile: /etc/pki/gha-ca.pem   # extra CAs for a GHES behind a private CA
 
 cuebot:
   hosts: [cuebot-1:8443, cuebot-2:8443]
