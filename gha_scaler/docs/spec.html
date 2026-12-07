@@ -86,7 +86,7 @@
 
 <main>
 <h1>cue-gha-scaler</h1>
-<div class="meta">Design spec · Draft v0.1 · 2026-12-07 · Status: proposal for initial experiments</div>
+<div class="meta">Design spec · Draft v0.2 · 2026-12-07 · Status: implemented, pending host validation (M0)</div>
 
 <p>A small Go service that runs GitHub Actions jobs on idle render farm capacity. It does this by
 launching ephemeral, just-in-time (JIT) GitHub runners as low-priority OpenCue jobs.
@@ -168,9 +168,9 @@ secrets, and nothing would clean up when things go wrong.</p>
     <path class="arrow back" d="M110,75 L335,75"/><text x="222" y="69" text-anchor="middle">long-poll: TotalAssignedJobs = 2</text>
     <path class="arrow" d="M340,105 L115,105"/><text x="228" y="99" text-anchor="middle">GenerateJitRunnerConfig ×2</text>
     <path class="arrow back" d="M110,125 L335,125"/><text x="228" y="140" text-anchor="middle" class="muted">encoded_jit_config ×2</text>
-    <path class="arrow" d="M340,165 L565,165"/><text x="455" y="159" text-anchor="middle">LaunchSpec (ci show, prio 1) ×2</text>
+    <path class="arrow" d="M340,165 L565,165"/><text x="455" y="159" text-anchor="middle">LaunchSpec (gha show, prio 1) ×2</text>
     <path class="arrow" d="M570,200 L795,200"/><text x="685" y="194" text-anchor="middle">dispatch frame (idle cores)</text>
-    <path class="arrow" d="M800,235 L115,235"/><text x="455" y="229" text-anchor="middle">run.sh --jitconfig → runner online</text>
+    <path class="arrow" d="M800,235 L115,235"/><text x="455" y="229" text-anchor="middle">run.sh (JIT config from env) → runner online</text>
     <path class="arrow back" d="M110,265 L795,265"/><text x="455" y="259" text-anchor="middle">job assigned → steps run</text>
     <path class="arrow" d="M800,300 L575,300"/><text x="685" y="294" text-anchor="middle">runner exits → frame SUCCEEDED</text>
     <path class="arrow back" d="M110,335 L335,335"/><text x="222" y="329" text-anchor="middle">TotalAssignedJobs = 0</text>
@@ -205,11 +205,12 @@ secrets, and nothing would clean up when things go wrong.</p>
   <tr><th>Topic</th><th>Decision</th><th>Notes</th></tr>
   <tr><td>Language</td><td>Go</td><td>Official <code>github.com/actions/scaleset</code> client; Go already in repo (<code>rest_gateway</code>).</td></tr>
   <tr><td>Location</td><td><code>OpenCue/gha_scaler/</code></td><td>Upstreamable; follows rest_gateway's proto generation pattern.</td></tr>
-  <tr><td>GitHub API</td><td>Runner scale sets + JIT</td><td>Handles sessions, acks and token refresh, and is what ARC uses. No inbound webhooks needed.</td></tr>
+  <tr><td>GitHub API</td><td>Runner scale sets + JIT</td><td><code>github.com/actions/scaleset</code> v0.5.0 handles sessions, acks and token refresh, and is what ARC uses. No inbound webhooks needed. Runner listing and removal use the REST API.</td></tr>
   <tr><td>GitHub scope</td><td>Organization</td><td>GitHub App installed on the org; a runner group restricts which repos can use it.</td></tr>
   <tr><td>Cuebot API</td><td>Direct gRPC</td><td>Go stubs generated from <code>proto/src</code>. Uses <code>LaunchSpec</code>, <code>GetJobs</code>, <code>GetFrames</code>, <code>Kill</code>.</td></tr>
-  <tr><td>Runner execution</td><td>Frame launches a container</td><td>The frame command starts a rootless Podman pod: runner and rootless dockerd.</td></tr>
-  <tr><td>JIT delivery</td><td>Env var on the job <span class="tag">pilot</span></td><td>Visible to job inspectors. Accepted risk; hardening path in §14.</td></tr>
+  <tr><td>Runner execution</td><td>Frame launches containers</td><td>The frame command starts, in rootless Podman, a Docker-in-Docker daemon and the runner sharing its network (§9).</td></tr>
+  <tr><td>JIT delivery</td><td>Env vars on the job, chunked <span class="tag">pilot</span></td><td>Split into 2048-byte values to fit Cuebot's column (§7.2). Visible to job inspectors. Accepted risk; hardening path in §14.</td></tr>
+  <tr><td>Spec rendering</td><td><code>encoding/xml</code></td><td>Structs mirror the DTD, so escaping and element order come from the encoder rather than a hand-escaped <code>text/template</code>.</td></tr>
   <tr><td>State</td><td>Stateless reconcile</td><td>OpenCue job name encodes the runner name; GitHub runner list is authoritative for registrations.</td></tr>
   <tr><td>Deployment</td><td>Container, single replica</td><td>Image built in CI next to the other OpenCue images.</td></tr>
   <tr><td>Starvation bound</td><td>Layer timeout + burst</td><td>No OpenCue changes.</td></tr>
@@ -232,17 +233,17 @@ secrets, and nothing would clean up when things go wrong.</p>
     <rect class="box" x="455" y="58" width="130" height="40" rx="5"/><text x="520" y="83" text-anchor="middle" font-size="12">scaler (Scale)</text>
     <rect class="box" x="315" y="110" width="130" height="40" rx="5"/><text x="380" y="135" text-anchor="middle" font-size="12">janitor (GC tick)</text>
     <rect class="box" x="455" y="110" width="130" height="40" rx="5"/><text x="520" y="135" text-anchor="middle" font-size="12">cue client (gRPC)</text>
-    <rect class="box" x="315" y="162" width="270" height="40" rx="5"/><text x="450" y="187" text-anchor="middle" font-size="12">jobspec templater · metrics · health</text>
+    <rect class="box" x="315" y="162" width="270" height="40" rx="5"/><text x="450" y="187" text-anchor="middle" font-size="12">jobspec (encoding/xml) · metrics · health</text>
 
     <rect class="box" x="680" y="30" width="200" height="120" rx="8"/>
     <text x="780" y="55" text-anchor="middle" font-weight="600">Cuebot</text>
-    <text x="780" y="80" text-anchor="middle" class="muted">show: ci</text>
+    <text x="780" y="80" text-anchor="middle" class="muted">show: gha</text>
     <text x="780" y="100" text-anchor="middle" class="muted">subs: burst-capped</text>
     <text x="780" y="120" text-anchor="middle" class="muted">priority: lowest</text>
 
     <rect class="box" x="560" y="240" width="320" height="80" rx="8"/>
     <text x="720" y="262" text-anchor="middle" font-weight="600">RQD host · frame (uid ci-runner)</text>
-    <text x="720" y="284" text-anchor="middle" class="muted" font-size="12">podman pod: actions-runner + dockerd-rootless</text>
+    <text x="720" y="284" text-anchor="middle" class="muted" font-size="12">rootless podman: actions-runner + docker:dind</text>
     <text x="720" y="304" text-anchor="middle" class="muted" font-size="12">scratch workdir · no show mounts · cgroup-contained</text>
   </g>
   <path class="arrow" d="M300,80 L224,80"/><path class="arrow back" d="M224,110 L300,110"/>
@@ -269,19 +270,33 @@ secrets, and nothing would clean up when things go wrong.</p>
   <li>The scaler creates or updates scale sets at startup (idempotent, looked up by name), and leaves them in place on shutdown.</li>
 </ul>
 <h3>6.3 Scaling signal</h3>
-<p>Each listener long-polls its scale set. Every message carries <code>Statistics.TotalAssignedJobs</code>, which is the
-desired runner count (clamped to the profile's <code>maxRunners</code>). <code>JobStarted</code> and <code>JobCompleted</code>
-messages only feed metrics: they map runner name to workflow job for logs and latency.</p>
-<pre><code>// listener.Scaler
+<p>Each listener long-polls its scale set. <code>Statistics.TotalAssignedJobs</code>, clamped to the profile's
+<code>maxRunners</code>, is the desired runner count. <code>JobStarted</code> messages only feed metrics (job wait time,
+runner online latency).</p>
+<pre><code>// github.Scaler, adapted to scaleset v0.5.0's listener.Scaler
 func (s *ProfileScaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error</code></pre>
+<p>The adapter in <code>internal/github</code> pins down the contract the scaler relies on:</p>
+<ul>
+  <li><code>Scale</code> is called once with the session statistics when the listener starts, then once per long poll.
+      The v0.5.0 listener calls it with a <code>nil</code> message after an <em>empty poll</em>; the adapter replaces that
+      with the last statistics and <code>MessageID = -2</code>, so the scaler reconciles at least once per poll.</li>
+  <li>Every job in <code>JobAvailableMessages</code> is acquired before <code>Scale</code> runs.</li>
+  <li>A message is acked only when <code>Scale</code> returns nil, so a message can be seen twice; job metrics skip
+      message IDs already seen. <code>Scale</code> fails only on a malformed message: GitHub and Cuebot errors are logged and
+      counted, and the next poll retries.</li>
+  <li>A failed listener restarts with capped exponential backoff (1 s to 2 min). Session conflicts are retried for
+      5 minutes, about the time GitHub takes to expire a session left by a crashed scaler (ARC waits similarly); after
+      that the scaler exits, since another replica holds the session.</li>
+</ul>
 
 <!-- ============================================================ -->
 <h2 id="opencue">7. OpenCue integration</h2>
 <h3>7.1 Farm setup (one-time, via cueadmin)</h3>
 <ul>
-  <li>Show <code>ci</code>, subscribed to the render allocations the pilot may use. <code>size = 0</code>; <code>burst</code> is the CI cap per allocation.</li>
+  <li>Show <code>gha</code>, subscribed to the render allocations the pilot may use. <code>size = 0</code>; <code>burst</code> is the CI cap per allocation.
+      The show is <code>gha</code> rather than <code>ci</code> because Cuebot requires show, shot and tag names of at least 3 characters.</li>
   <li>The Linux user <code>ci-runner</code> exists on every eligible host with a fixed uid, subuid/subgid ranges and lingering enabled (see §9).</li>
-  <li>Optional host tag (e.g. <code>ci</code>) to limit CI to hosts prepared for rootless containers.</li>
+  <li>Optional host tag (e.g. <code>gha</code>) to limit CI to hosts prepared for rootless containers.</li>
 </ul>
 <div class="callout warn"><strong>Why size doesn't help:</strong> Java Cuebot orders dispatch by
 <code>job_resource.int_priority</code>. Subscription <code>int_size</code> isn't used for dispatch ordering, while burst
@@ -289,45 +304,61 @@ is a hard cap (<code>DispatchQuery.java</code>). Low priority therefore comes fr
 
 <h3>7.2 Job shape</h3>
 <p>One OpenCue job per runner: one layer, one frame. Naming encodes everything reconciliation needs:</p>
-<pre><code>job name:    ci-&lt;profile&gt;-ci-runner_&lt;runnerName&gt;      (show-shot-user_name)
-runnerName:  &lt;profile&gt;-&lt;ulid&gt;                          e.g. opencue-linux-4c16g-01JF…</code></pre>
+<pre><code>runner name: &lt;profile&gt;-&lt;ulid&gt;                        e.g. opencue-linux-4c16g-01jf…
+shot:        &lt;profile&gt; with - → _                      e.g. opencue_linux_4c16g
+job name:    &lt;show&gt;-&lt;shot&gt;-&lt;user&gt;_&lt;runner name with - → _&gt;
+             e.g. gha-opencue_linux_4c16g-ci-runner_opencue_linux_4c16g_01jf…</code></pre>
+<p>Cuebot builds job names as <code>show-shot-user_name</code> and treats <code>-</code> as the separator, so dashes in the
+profile and runner name become underscores. The ULID is lowercased. Parsing reverses the mapping and checks that the shot
+matches the runner's profile; jobs whose names don't parse are ignored. Profile names are lowercase words separated by
+single dashes, which keeps the mapping reversible.</p>
 <table>
   <tr><th>Field</th><th>Value</th><th>Reason</th></tr>
   <tr><td>priority</td><td>1</td><td>Renders dispatch first.</td></tr>
   <tr><td>maxretries</td><td><strong>0</strong></td><td>The JIT blob is single-use, so a retry can never succeed. The scaler replaces lost runners instead.</td></tr>
   <tr><td>timeout</td><td>profile value (e.g. 60 min)</td><td>Starvation bound.</td></tr>
   <tr><td>timeout_llu</td><td>profile value (e.g. 20 min)</td><td>Kill hung or idle runners that produce no log output.</td></tr>
-  <tr><td>cores / memory</td><td>profile</td><td>Reserved for the container; enforced by rqd cgroups.</td></tr>
-  <tr><td>tags</td><td>profile (e.g. <code>ci</code>)</td><td>Only prepared hosts.</td></tr>
-  <tr><td>env</td><td><code>GHA_JITCONFIG</code>, <code>GHA_RUNNER_IMAGE</code></td><td>Pilot secret delivery (§14).</td></tr>
+  <tr><td>cores / memory</td><td>profile, <code>threadable</code> false</td><td>Reserved for the containers. Not threadable, so the frame is booked exactly the profile's cores.</td></tr>
+  <tr><td>tags</td><td>profile (e.g. <code>gha</code>)</td><td>Only prepared hosts.</td></tr>
+  <tr><td>env</td><td><code>GHA_JITCONFIG_COUNT</code>, <code>GHA_JITCONFIG_0…n-1</code>, <code>GHA_RUNNER_IMAGE</code></td><td>Pilot secret delivery (§14).</td></tr>
   <tr><td>autoeat</td><td>false</td><td>A failed frame should stay visible for debugging.</td></tr>
 </table>
 
+<div class="callout warn"><strong>Chunked JIT config:</strong> Cuebot stores env values in <code>job_env.str_value</code>, a
+<code>VARCHAR(2048)</code>, and creates launched jobs asynchronously, so an oversized value would fail <em>after</em>
+<code>LaunchSpec</code> returned success. The JIT config (ASCII, typically a few KB) is split into 2048-byte chunks, at most
+16, and the entrypoint concatenates them in order. The image reference is checked against the same limit.</div>
+
+<p>The spec is rendered with <code>encoding/xml</code> from structs that mirror DTD <code>cjsl-1.15</code>, in element order.
+A golden file (<code>internal/jobspec/testdata/runner.xml</code>):</p>
 <pre><code>&lt;?xml version="1.0"?&gt;
-&lt;!DOCTYPE spec PUBLIC "SPI Cue Specification Language" "http://localhost:8080/spcue/dtd/cjsl-1.9.dtd"&gt;
+&lt;!DOCTYPE spec PUBLIC "SPI Cue  Specification Language" "http://localhost:8080/spcue/dtd/cjsl-1.15.dtd"&gt;
 &lt;spec&gt;
-  &lt;facility&gt;{{.Facility}}&lt;/facility&gt;
-  &lt;show&gt;ci&lt;/show&gt;
-  &lt;shot&gt;{{.Profile}}&lt;/shot&gt;
+  &lt;facility&gt;local&lt;/facility&gt;
+  &lt;show&gt;gha&lt;/show&gt;
+  &lt;shot&gt;opencue_linux_4c16g&lt;/shot&gt;
   &lt;user&gt;ci-runner&lt;/user&gt;
-  &lt;uid&gt;{{.UID}}&lt;/uid&gt;
-  &lt;job name="{{.RunnerName}}"&gt;
+  &lt;uid&gt;6100&lt;/uid&gt;
+  &lt;job name="gha-opencue_linux_4c16g-ci-runner_opencue_linux_4c16g_01jf0000000000000000000000"&gt;
     &lt;priority&gt;1&lt;/priority&gt;
     &lt;maxretries&gt;0&lt;/maxretries&gt;
     &lt;autoeat&gt;false&lt;/autoeat&gt;
     &lt;env&gt;
-      &lt;key name="GHA_JITCONFIG"&gt;{{.JitConfig}}&lt;/key&gt;
-      &lt;key name="GHA_RUNNER_IMAGE"&gt;{{.Image}}&lt;/key&gt;
+      &lt;key name="GHA_JITCONFIG_COUNT"&gt;1&lt;/key&gt;
+      &lt;key name="GHA_JITCONFIG_0"&gt;eyJydW5uZXIiOiJ4In0=&lt;/key&gt;
+      &lt;key name="GHA_RUNNER_IMAGE"&gt;registry.example.internal/ci/actions-runner:2.330&lt;/key&gt;
     &lt;/env&gt;
     &lt;layers&gt;
       &lt;layer name="runner" type="Render"&gt;
-        &lt;cmd&gt;{{.Entrypoint}}&lt;/cmd&gt;
-        &lt;range&gt;1&lt;/range&gt;&lt;chunk&gt;1&lt;/chunk&gt;
-        &lt;cores&gt;{{.Cores}}&lt;/cores&gt;
-        &lt;memory&gt;{{.Memory}}&lt;/memory&gt;
-        &lt;timeout&gt;{{.TimeoutMin}}&lt;/timeout&gt;
-        &lt;timeout_llu&gt;{{.TimeoutLLUMin}}&lt;/timeout_llu&gt;
-        &lt;tags&gt;{{.Tags}}&lt;/tags&gt;
+        &lt;cmd&gt;/opt/gha-runner/entrypoint.sh&lt;/cmd&gt;
+        &lt;range&gt;1&lt;/range&gt;
+        &lt;chunk&gt;1&lt;/chunk&gt;
+        &lt;cores&gt;4.0&lt;/cores&gt;
+        &lt;threadable&gt;false&lt;/threadable&gt;
+        &lt;memory&gt;16g&lt;/memory&gt;
+        &lt;timeout&gt;60&lt;/timeout&gt;
+        &lt;timeout_llu&gt;20&lt;/timeout_llu&gt;
+        &lt;tags&gt;gha | rootless&lt;/tags&gt;
       &lt;/layer&gt;
     &lt;/layers&gt;
   &lt;/job&gt;
@@ -337,14 +368,14 @@ runnerName:  &lt;profile&gt;-&lt;ulid&gt;                          e.g. opencue-
 <table>
   <tr><th>Call</th><th>Purpose</th></tr>
   <tr><td><code>JobInterface.LaunchSpec</code></td><td>Submit a runner job.</td></tr>
-  <tr><td><code>JobInterface.GetJobs</code> (show=ci, include finished=false)</td><td>List in-flight runner jobs per profile.</td></tr>
-  <tr><td><code>JobInterface.GetFrames</code></td><td>Tell a <em>waiting</em> frame from a <em>running</em> one when scaling down.</td></tr>
-  <tr><td><code>JobInterface.Kill</code></td><td>Cancel surplus waiting runners, and idle running ones.</td></tr>
+  <tr><td><code>JobInterface.GetJobs</code> (show, user, shot = profile)</td><td>List the runner jobs of a profile. The job stats give waiting, running or dead.</td></tr>
+  <tr><td><code>JobInterface.GetFrames</code> (page 1, limit 1)</td><td>For running jobs only: the frame's start time and current state.</td></tr>
+  <tr><td><code>JobInterface.Kill</code></td><td>Retire surplus, idle, stuck and dead runners, with the reason in the kill message.</td></tr>
 </table>
 
 <!-- ============================================================ -->
 <h2 id="reconcile">8. Reconciliation loop</h2>
-<p>Two loops per profile, serialized by a per-profile mutex.</p>
+<p>Two loops per profile, serialized by a per-profile mutex. Every GitHub and Cuebot call has a 30 s timeout.</p>
 
 <div class="tabs" id="rtabs">
   <button class="on" data-t="t-scale">Scale (on message)</button>
@@ -352,89 +383,134 @@ runnerName:  &lt;profile&gt;-&lt;ulid&gt;                          e.g. opencue-
 </div>
 <div class="tabpanel on" id="t-scale">
 <pre><code>desired  := min(msg.Statistics.TotalAssignedJobs, profile.MaxRunners)
-jobs     := cue.ListRunnerJobs(profile)              // pending + running, from job names
-waiting  := jobs where frame.state == WAITING
-inflight := len(jobs)
+jobs, ok := cue.ListRunnerJobs(profile)              // waiting, running, dead
+if !ok { return }                                    // no count, no submissions
+inflight := waiting + running + launching            // launching: launched, not listed yet
 
 switch {
 case desired &gt; inflight:
-    for range desired - inflight:                    // bounded by profile.MaxSubmitPerTick
-        name := newRunnerName(profile)
-        jit  := gh.GenerateJitRunnerConfig(scaleSetID, name)
-        if err := cue.Launch(spec(profile, name, jit)); err != nil {
-            gh.RemoveRunner(jit.Runner.ID)           // never leave an orphan registration
+    for range min(desired - inflight, profile.MaxSubmitPerTick):
+        name := naming.NewRunnerName(profile)
+        jit  := gh.GenerateJIT(scaleSetID, name)     // stop at the first failure
+        if err := cue.Launch(jobspec.Render(...)); err != nil {
+            gh.RemoveRunner(jit.RunnerID)            // never leave an orphan registration
+            break
         }
+        launching[name] = now
 
 case desired &lt; inflight:
-    surplus := inflight - desired
-    for _, j := range newestFirst(waiting)[:min(surplus, len(waiting))]:
+    for _, j := range newestFirst(waiting)[:min(inflight - desired, len(waiting))]:
+        gh.RemoveRunnerByName(j.RunnerName)          // first, so no job lands on it
         cue.Kill(j)                                  // not started: safe to kill
-        gh.RemoveRunnerByName(j.RunnerName)
-    // running frames are left alone; janitor handles idle ones
+    // running frames are left to the janitor
 }</code></pre>
+<p><strong>Launch TTL.</strong> Cuebot creates launched jobs asynchronously, so a job may not be listed right after
+<code>LaunchSpec</code>. A launched runner counts as in flight until Cuebot lists it or for <code>LaunchTTL = 2 min</code>,
+which prevents double submissions on the next poll.</p>
 </div>
 <div class="tabpanel" id="t-gc">
-<pre><code>ghRunners  := gh.ListRunners(scaleSet)               // name → {id, status, busy}
-cueJobs    := cue.ListRunnerJobs(profile)            // name → job
+<pre><code>jobs    := cue.ListRunnerJobs(profile)               // skip the pass on any listing error
+runners := gh.ListRunners(scaleSet)                  // name → {id, online, busy, createdAt}
 
-// 1. registration without a job (submit failed, frame killed/timed out/dead)
-for name, r := range ghRunners where name ∉ cueJobs and age(r) &gt; grace:
-    gh.RemoveRunner(r.ID)
+// 1. dead job: the frame failed, so its JIT config is spent
+for j in jobs where j.dead:                    retire(j, "dead")
 
-// 2. running frame whose runner is online but idle too long, while over desired
-for name, j := range cueJobs where j.running and ghRunners[name].online
-                               and !ghRunners[name].busy
-                               and idleFor(name) &gt; profile.IdleTimeout
-                               and inflight &gt; desired:
-    gh.RemoveRunner(ghRunners[name].ID)              // first, so no job lands on it
-    cue.Kill(j)
+// 2. running frame whose runner never came online
+for j in jobs where j.running and !seenOnline(j) and !runners[j].online
+               and j.runningFor &gt; profile.StartupTimeout:
+                                               retire(j, "startup")
 
-// 3. running frame whose runner never came online
-for name, j := range cueJobs where j.runningFor &gt; profile.StartupTimeout
-                               and ghRunners[name].offline:
-    cue.Kill(j); gh.RemoveRunnerByName(name)</code></pre>
+// 3. online, idle runners while above the last desired count, longest idle first
+for j in idleLongest(jobs, profile.IdleTimeout) while inflight &gt; desired:
+                                               retire(j, "idle")
+
+// 4. registration with no job and no recent launch
+for r in runners where r ∉ jobs and r ∉ launching and !r.busy
+                  and age(r) &gt; OrphanGrace:  gh.RemoveRunner(r.ID)  // "orphan"
+
+retire(j, reason):
+    gh.RemoveRunner(j)        // first, so GitHub assigns no job to it
+    if busy: return           // a runner running a job is never killed
+    cue.Kill(j)</code></pre>
+<p><strong>Orphan grace.</strong> <code>OrphanGrace = LaunchTTL + 1 min</code>: a registration is never removed while its
+job may still be on its way to Cuebot. The idle rule waits for the first <code>Scale</code> call, since it needs a desired count.</p>
 </div>
 
 <div class="callout"><strong>Stateless:</strong> every decision is recomputed from <code>cue.ListRunnerJobs</code> and
-<code>gh.ListRunners</code>, so a restart loses nothing. Idle duration (<code>idleFor</code>) is the only in-memory
-hint. After a restart it resets, which just delays one idle kill.</div>
+<code>gh.ListRunners</code>. The only in-memory state is the launching set, idle-since times and which runners were seen
+online. After a restart they reset, which at worst delays an idle or startup kill by one timeout.</div>
 
 <!-- ============================================================ -->
 <h2 id="runner">9. Runner frame</h2>
-<p>The frame command is a small script shipped in the image's <code>/opt/gha-runner/entrypoint.sh</code> and installed on
-hosts (or embedded in the job command). It runs as <code>ci-runner</code> and:</p>
+<p>The frame command is <code>runner/entrypoint.sh</code>, installed on hosts at the profile's <code>entrypoint</code>
+(e.g. <code>/opt/gha-runner/entrypoint.sh</code>). RQD runs it as <code>ci-runner</code>, and it:</p>
 <ol>
-  <li>creates a scratch dir under the frame's temp space and sets a trap to remove it on exit;</li>
-  <li>starts a rootless Podman pod with two containers:
-    <ul>
-      <li><code>dockerd</code>: <code>docker:dind-rootless</code>, exposing a socket on a shared pod volume;</li>
-      <li><code>runner</code>: <code>$GHA_RUNNER_IMAGE</code> (based on <code>ghcr.io/actions/actions-runner</code>), with <code>DOCKER_HOST</code> pointing at the shared socket, running <code>run.sh --jitconfig "$GHA_JITCONFIG"</code>;</li>
-    </ul>
-  </li>
-  <li>waits on the runner container, tears down the pod, and exits with the runner's exit code.</li>
+  <li>reassembles the JIT config from <code>GHA_JITCONFIG_COUNT</code> and <code>GHA_JITCONFIG_0…n-1</code>, failing if the
+      count isn't a positive integer or a chunk is missing, then unsets the chunks;</li>
+  <li>creates a scratch dir under <code>$TMPDIR</code> (default <code>/tmp</code>; RQD sets no per-frame temp dir) and traps
+      <code>EXIT</code>, <code>INT</code> and <code>TERM</code> to remove the containers and the scratch dir;</li>
+  <li>copies the runner image's <code>externals/</code> into the scratch dir, for container jobs;</li>
+  <li>starts <code>docker:dind</code> detached, with its socket, data root, work dir and externals in the scratch dir, and
+      waits for dockerd to answer (<code>GHA_DIND_TIMEOUT</code>, default 120 s);</li>
+  <li>starts the runner from <code>$GHA_RUNNER_IMAGE</code> in dind's network namespace, with
+      <code>DOCKER_HOST</code> on the shared socket, waits on it, and exits with its exit code.</li>
 </ol>
-<pre><code>podman pod create --name "$POD" --cpus "$CUE_THREADS" --memory "${MEM}"
-podman run -d --pod "$POD" --name dind --privileged \
-    -v "$SCRATCH/docker:/home/rootless/.local/share/docker" \
-    -v "$SCRATCH/sock:/run/user/1000" docker:dind-rootless
-podman run --rm --pod "$POD" --name runner \
-    -e DOCKER_HOST=unix:///run/sock/docker.sock -v "$SCRATCH/sock:/run/sock" \
-    -v "$SCRATCH/work:/home/runner/_work" \
-    "$GHA_RUNNER_IMAGE" ./run.sh --jitconfig "$GHA_JITCONFIG"</code></pre>
-<p><code>--privileged</code> here is scoped to the rootless user namespace of <code>ci-runner</code>. It isn't host root.</p>
+<pre><code>podman run -d --cgroups=split --cpus "$CUE_THREADS" --memory "${CUE_MEMORY}k" \
+    --name "$DIND" --privileged --env DOCKER_TLS_CERTDIR= \
+    -v "$SCRATCH/sock:/run/dind" -v "$SCRATCH/docker:/var/lib/docker" \
+    -v "$SCRATCH/work:/home/runner/_work" -v "$SCRATCH/externals:/home/runner/externals" \
+    docker.io/library/docker:dind dockerd --host unix:///run/dind/docker.sock --group 2375
+
+ACTIONS_RUNNER_INPUT_JITCONFIG="$JIT_CONFIG" podman run --rm --cgroups=split --cpus … --memory … \
+    --name "$RUNNER" --network "container:$DIND" --group-add 2375 \
+    --env ACTIONS_RUNNER_INPUT_JITCONFIG --env DOCKER_HOST=unix:///run/dind/docker.sock \
+    -v "$SCRATCH/sock:/run/dind" \
+    -v "$SCRATCH/work:/home/runner/_work" -v "$SCRATCH/externals:/home/runner/externals" \
+    "$GHA_RUNNER_IMAGE" /home/runner/run.sh &amp;
+wait $!</code></pre>
+<ul>
+  <li><strong>JIT config out of every command line.</strong> The runner reads <code>ACTIONS_RUNNER_INPUT_JITCONFIG</code> as its
+      <code>--jitconfig</code> argument and clears it before running jobs (ARC delivers it the same way). <code>--env NAME</code>
+      without a value copies it from podman's environment, so it is never in host or container argv (<code>ps</code>) and the
+      entrypoint never writes it to disk. A <code>run.sh --jitconfig "$X"</code> inside the container would still show in host
+      <code>ps</code>, since container processes are host processes.</li>
+  <li><strong>No pod.</strong> A pod's infra container is always created through systemd, under the user's slice, outside
+      the frame cgroup, and pod-level limits apply to the pod's cgroup, which <code>--cgroups=split</code> containers don't use.
+      <code>--network container:</code> gives the runner the same shared localhost without either.</li>
+  <li><strong>Rootful dockerd in a rootless container.</strong> <code>docker:dind-rootless</code> fails under rootless Podman:
+      rootlesskit needs a nested user namespace with more ids than Podman maps (<code>newuidmap</code> fails). Plain
+      <code>docker:dind</code> runs as root of <code>ci-runner</code>'s user namespace, i.e. as <code>ci-runner</code> on the host;
+      <code>--privileged</code> grants nothing outside that namespace.</li>
+  <li><strong>Same paths in both containers.</strong> For container jobs the runner passes its work and externals dirs to
+      dockerd as bind mounts, so dockerd has to see them at the same paths.</li>
+  <li><strong>Limits from RQD.</strong> Cuebot sets <code>CUE_THREADS</code> (reserved cores) and <code>CUE_MEMORY</code>
+      (reserved KB) on every frame. Each container is capped at the full reservation, when the frame cgroup has the
+      <code>cpu</code> and <code>memory</code> controllers; otherwise the entrypoint logs a warning and runs unlimited.</li>
+  <li><strong>Kill.</strong> The runner runs in the background and the script <code>wait</code>s, so a SIGTERM from RQD
+      interrupts the wait and the trap removes the containers. A SIGKILL skips the trap, and conmon, outside the frame's
+      process group, would keep the containers running; so before starting any container the script starts a
+      <em>reaper</em> with <code>setsid</code> that waits for the script's PID to go away and then force-removes the named
+      containers and the scratch dir. After a normal exit the scratch dir is already gone and the reaper does nothing.
+      Under frame cgroups the reaper is in the frame cgroup and dies with the frame, which is fine: so do the containers.</li>
+  <li><strong>Exit code caveat.</strong> <code>run.sh</code> exits 0 when the runner rejects its JIT config, so such a frame
+      shows SUCCEEDED. The frame log has the runner's error.</li>
+</ul>
 
 <h3>Host prerequisites</h3>
 <ul>
-  <li>cgroup v2 with delegation to user sessions; <code>ci-runner</code> has subuid/subgid ranges and lingering enabled.</li>
-  <li>Podman ≥ 4 and <code>fuse-overlayfs</code> (or native rootless overlay).</li>
-  <li>Runner and DinD images pre-pulled or available from an internal registry mirror.</li>
+  <li>cgroup v2; <code>ci-runner</code> has subuid/subgid ranges and lingering enabled.</li>
+  <li>Podman ≥ 4 and native rootless overlay or <code>fuse-overlayfs</code>.</li>
+  <li>Recommended: RQD with frame cgroups (Rust RQD), so a frame kill reaches conmon and the containers, which are outside
+      the frame's session and process group. With the Python RQD's process-group SIGKILL the reaper cleans up instead.</li>
+  <li>Runner and DinD images pre-pulled or available from an internal registry mirror (<code>GHA_DIND_IMAGE</code>).</li>
   <li>Outbound HTTPS to GHES and to package and registry mirrors. No route to show storage or the farm management network.</li>
 </ul>
 
-<div class="callout warn"><strong>Validate first (M0):</strong> rootless Podman may put containers under the user's systemd
-slice and <em>escape the frame's cgroup</em> that RQD set up in phase 1 containment. The pilot must confirm that
-<code>--cgroup-manager=cgroupfs</code> or <code>--cgroups=split</code> keeps container processes inside the frame cgroup,
-so cores and memory stay accounted for and timeouts kill the whole tree.</div>
+<div class="callout warn"><strong>Validate first (M0):</strong> rootless Podman puts containers under the user's systemd
+slice by default, <em>outside the frame's cgroup</em>. The entrypoint uses <code>--cgroups=split</code>, which keeps conmon
+and the payload in sub-cgroups of the caller's cgroup, and logs the cgroup dind lands in, warning when it is outside the
+frame's. Outside RQD this was confirmed by hand (default mode and pod infra containers escape; split stays). M0 must still
+confirm it under RQD's frame cgroups, along with which controllers the frame cgroup offers for limits.</div>
 
 <!-- ============================================================ -->
 <h2 id="config">10. Configuration</h2>
@@ -446,28 +522,31 @@ github:
     installationID: 123456
     privateKeyFile: /run/secrets/gha-app.pem
   runnerGroup: farm-ci
+  # caFile: /etc/pki/gha-ca.pem   # extra CAs for a GHES behind a private CA
 
 cuebot:
   hosts: [cuebot-1:8443, cuebot-2:8443]
   facility: local
-  show: ci
+  show: gha             # Cuebot show names need at least 3 characters
   user: ci-runner
   uid: 6100
 
+# Applied to every profile that doesn't set the field itself.
 defaults:
   image: registry.example.internal/ci/actions-runner:2.3xx
   entrypoint: /opt/gha-runner/entrypoint.sh
-  tags: [ci]
-  timeout: 60m
+  tags: [gha]           # Cuebot host tags need at least 3 characters
+  timeout: 60m          # OpenCue layer timeouts are whole minutes
   timeoutLLU: 20m
   startupTimeout: 10m
   idleTimeout: 5m
   maxSubmitPerTick: 10
 
+# Each profile is a GitHub scale set; its name is the runs-on label.
 profiles:
   - name: opencue-linux-4c16g
     cores: 4
-    memory: 16Gi
+    memory: 16Gi        # Mi, Gi or Ti
     maxRunners: 40
   - name: opencue-linux-16c64g
     cores: 16
@@ -476,29 +555,31 @@ profiles:
     timeout: 120m
 
 server:
-  listen: :9090          # /metrics, /healthz, /readyz</code></pre>
+  listen: :9090         # /metrics, /healthz, /readyz</code></pre>
 
 <!-- ============================================================ -->
 <h2 id="layout">11. Go package layout</h2>
 <pre><code>gha_scaler/
-├── cmd/cue-gha-scaler/main.go     # flags, config load, wiring, signal handling
+├── cmd/cue-gha-scaler/            # flags, logging, config load, wiring, signal handling
 ├── internal/
-│   ├── config/                    # YAML → typed config, validation, defaults
-│   ├── cue/                       # Cuebot gRPC client (interface + impl), job listing by name
-│   ├── jobspec/                   # text/template spec rendering + XML escaping
-│   ├── github/                    # thin wrapper over scaleset client (interface for fakes)
-│   ├── scaler/                    # ProfileScaler (listener.Scaler) + janitor
+│   ├── app/                       # per-profile listener + janitor lifecycle, restarts, /healthz, /readyz
+│   ├── config/                    # YAML → typed config, defaults, validation
+│   ├── cue/                       # Cuebot gRPC client (interface + impl), runner jobs by name
+│   ├── github/                    # scaleset client, Scale adapter, REST runner listing/removal
+│   ├── jobspec/                   # encoding/xml spec rendering, JIT chunking, golden files
+│   ├── metrics/                   # Prometheus collectors (implements scaler.Observer)
 │   ├── naming/                    # runner/job name encode/parse
-│   └── metrics/                   # prometheus collectors
-├── gen/                           # generated proto stubs (via generate_proto.sh)
-├── docker/entrypoint.sh           # frame-side runner launcher
+│   └── scaler/                    # ProfileScaler (Scale) + Janitor, Observer interface
+├── runner/entrypoint.sh           # frame-side runner launcher (+ Go test with a fake podman)
+├── gen/                           # generated proto stubs (generate_proto.sh, not committed)
+├── docs/spec.html
 ├── Dockerfile
 ├── config.example.yaml
 └── go.mod</code></pre>
 <ul>
   <li>Small interfaces at the boundaries (<code>cue.Client</code>, <code>github.Client</code>), so <code>scaler</code> can be unit-tested with fakes.</li>
   <li><code>log/slog</code> for structured logs, and <code>context</code> for cancellation through every call.</li>
-  <li>One goroutine per profile listener and one janitor ticker, managed with <code>errgroup</code>. SIGTERM stops listeners, and in-flight frames are left to finish.</li>
+  <li>Two goroutines per profile, its listener and its janitor, managed with <code>errgroup</code>. SIGTERM stops listeners and closes their sessions, and in-flight frames are left to finish.</li>
 </ul>
 
 <!-- ============================================================ -->
@@ -506,13 +587,18 @@ server:
 <table>
   <tr><th>Metric</th><th>Type</th><th>Labels</th></tr>
   <tr><td><code>gha_scaler_desired_runners</code></td><td>gauge</td><td>profile</td></tr>
-  <tr><td><code>gha_scaler_inflight_runners</code></td><td>gauge</td><td>profile, state (waiting|running)</td></tr>
-  <tr><td><code>gha_scaler_runners_submitted_total</code></td><td>counter</td><td>profile, result</td></tr>
-  <tr><td><code>gha_scaler_runners_killed_total</code></td><td>counter</td><td>profile, reason (surplus|idle|startup|orphan)</td></tr>
-  <tr><td><code>gha_scaler_dispatch_latency_seconds</code></td><td>histogram</td><td>profile: submit → runner online</td></tr>
-  <tr><td><code>gha_scaler_job_wait_seconds</code></td><td>histogram</td><td>profile: GitHub job queued → started</td></tr>
+  <tr><td><code>gha_scaler_inflight_runners</code></td><td>gauge</td><td>profile, state (waiting|running|launching)</td></tr>
+  <tr><td><code>gha_scaler_runners_submitted_total</code></td><td>counter</td><td>profile, result (ok|jit_error|render_error|launch_error)</td></tr>
+  <tr><td><code>gha_scaler_runners_killed_total</code></td><td>counter</td><td>profile, reason (surplus|idle|startup|dead|orphan)</td></tr>
+  <tr><td><code>gha_scaler_dispatch_latency_seconds</code></td><td>histogram</td><td>profile: runner created → first seen online</td></tr>
+  <tr><td><code>gha_scaler_job_wait_seconds</code></td><td>histogram</td><td>profile: GitHub job queued → runner assigned</td></tr>
   <tr><td><code>gha_scaler_api_errors_total</code></td><td>counter</td><td>target (github|cuebot), op</td></tr>
+  <tr><td><code>gha_scaler_listener_restarts_total</code></td><td>counter</td><td>profile, reason (error|session_conflict)</td></tr>
+  <tr><td><code>gha_scaler_build_info</code></td><td>gauge</td><td>version</td></tr>
 </table>
+<p>Plus Go runtime and process collectors. <code>dispatch_latency_seconds</code> is sampled on janitor passes and
+<code>JobStarted</code> messages, so its resolution is coarse. <code>/healthz</code> reports the process is up;
+<code>/readyz</code> reports every profile's listener holds a session.</p>
 
 <!-- ============================================================ -->
 <h2 id="failures">13. Failure modes</h2>
@@ -520,12 +606,12 @@ server:
   <tr><th>Scenario</th><th>Effect</th><th>Handling</th></tr>
   <tr><td>Farm full, frames stay WAITING</td><td>GitHub jobs queue</td><td>Expected. Surfaces in <code>job_wait_seconds</code>; latency-sensitive jobs stay on VM runners.</td></tr>
   <tr><td>LaunchSpec fails after JIT generated</td><td>Offline registration left behind</td><td>Immediate <code>RemoveRunner</code>; janitor rule 1 as a backstop.</td></tr>
-  <tr><td>Frame killed or hits timeout mid-job</td><td>GitHub job fails</td><td>Accepted. Users rerun. Janitor removes the registration.</td></tr>
+  <tr><td>Frame killed or hits timeout mid-job</td><td>GitHub job fails</td><td>Accepted. Users rerun. The dead-job rule kills the job's remains and removes the registration.</td></tr>
   <tr><td>Container never connects (image pull, network)</td><td>Cores held, no work</td><td><code>startupTimeout</code> kill (janitor rule 3); alert on startup kill rate.</td></tr>
   <tr><td>Workflow cancelled before pickup</td><td>Surplus runners</td><td>Scale-down kills WAITING frames; idle running ones go via <code>idleTimeout</code>.</td></tr>
   <tr><td>Scaler down</td><td>No new runners; existing ones finish</td><td>Restart-safe. Listener resumes the session and reconciles.</td></tr>
-  <tr><td>Cuebot unreachable</td><td>Can't submit or list</td><td>Back off and retry. Don't generate JIT configs while Cuebot is unhealthy.</td></tr>
-  <tr><td>Session conflict (second replica)</td><td>Listener fails to start</td><td>Single replica enforced by deployment; fail fast with a clear error.</td></tr>
+  <tr><td>Cuebot unreachable</td><td>Can't submit or list</td><td>Without a job listing <code>Scale</code> submits nothing, so no JIT configs are generated; the next poll retries.</td></tr>
+  <tr><td>Session conflict</td><td>Listener fails to start</td><td>Retried for 5 minutes, which covers a session left by a crashed scaler; after that the scaler exits with an error naming a second replica.</td></tr>
 </table>
 
 <!-- ============================================================ -->
@@ -535,18 +621,19 @@ server:
   <li><strong>Blast radius:</strong> the runner group is restricted to allowlisted repos. Don't allow it for public or forked-PR workflows.</li>
   <li><strong>Credentials:</strong> the GitHub App key lives only in the scaler. Frames never see App or admin tokens.</li>
 </ul>
-<div class="callout warn"><strong>Pilot risk: JIT config in the job env.</strong> Anyone who can inspect the job (CueGUI, API) can
+<div class="callout warn"><strong>Pilot risk: JIT config in the job env.</strong> On the host the config stays out of command
+lines (§9), and the runner clears it from its environment before running job steps. But anyone who can inspect the job (CueGUI, API) can
 read the blob while the frame is waiting. A rogue holder could connect a runner first and receive a job, including that
 job's <code>GITHUB_TOKEN</code> and secrets. Mitigations for the pilot: restricted repos, short wait times, and limiting
-who can view the <code>ci</code> show. <br><strong>Hardening path:</strong> the scaler serves the blob from a one-time,
+who can view the <code>gha</code> show. <br><strong>Hardening path:</strong> the scaler serves the blob from a one-time,
 short-TTL token endpoint, and the frame only carries the token. This changes the entrypoint and adds an HTTPS listener;
 the rest of the design stays the same.</div>
 
 <!-- ============================================================ -->
 <h2 id="testing">15. Testing</h2>
 <ul>
-  <li><strong>Unit:</strong> table-driven tests for <code>scaler</code> against fake <code>cue</code> and <code>github</code> clients. Cover scale up and down, submit failure cleanup, janitor rules, clamping and naming round-trips. Golden-file tests for rendered job specs (DTD-valid, XML-escaped).</li>
-  <li><strong>Integration:</strong> the docker-compose sandbox (Cuebot, DB, RQD) plus a fake scale set server. Assert jobs appear in the <code>ci</code> show and are killed on scale-down.</li>
+  <li><strong>Unit:</strong> table-driven tests for <code>scaler</code> against fake <code>cue</code> and <code>github</code> clients. Cover scale up and down, submit failure cleanup, janitor rules, clamping and naming round-trips. Golden-file tests for rendered job specs (DTD-valid, XML-escaped, chunked JIT config). The entrypoint runs against a fake <code>podman</code>: the JIT config never appears in arguments, exit codes propagate, SIGTERM tears down, and after a SIGKILL the reaper does.</li>
+  <li><strong>Integration:</strong> the docker-compose sandbox (Cuebot, DB, RQD) plus a fake scale set server. Assert jobs appear in the <code>gha</code> show and are killed on scale-down.</li>
   <li><strong>Smoke (M1):</strong> a real GHES test org and a pilot repo with a workflow that runs plain steps, a <code>container:</code> job and <code>docker build</code>.</li>
 </ul>
 
@@ -566,7 +653,7 @@ the rest of the design stays the same.</div>
   <li>Which render allocations, and what burst values, for the pilot?</li>
   <li>Runner image: reuse the image from the current VM runners (toolchain parity), or start from the upstream <code>actions-runner</code> image?</li>
   <li>Does the farm network allow egress to GHES and registry mirrors from render hosts, or do we need a proxy?</li>
-  <li>Who should be able to view the <code>ci</code> show while the JIT config lives in the env?</li>
+  <li>Who should be able to view the <code>gha</code> show while the JIT config lives in the env?</li>
   <li>Upstream naming: is <code>gha_scaler</code> acceptable as a top-level OpenCue component, or should it sit under a <code>contrib/</code>-style directory?</li>
 </ol>
 </main>
