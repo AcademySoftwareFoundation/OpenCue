@@ -2351,7 +2351,7 @@ public class MaestroTests {
         assertEquals("capacity", map(tick.s, "waitReasonByLayer").get("wide"));
         assertTrue("debt accrues", tick.debt("wide") > 300_000L);
         assertTrue(tick.requested("wide"));
-        for (Maestro.BookableHost h : tick.reqs.get(0).targetHosts)
+        for (Maestro.BookableHost h : tick.reqs.get(0).targetHosts())
             assertEquals("only the seated host is offered", "big0", h.hostId);
 
         // The cap counts every fitting host (floor(0.5 * 5) = 2), not just the one seated
@@ -2367,7 +2367,7 @@ public class MaestroTests {
         tick.limitBudgets.put("lic", fullSeats("big0", "big1"));
         tick.run(mixedFarm(), seatLayer());
         Set<String> offered = new HashSet<>();
-        for (Maestro.BookableHost h : tick.reqs.get(0).targetHosts)
+        for (Maestro.BookableHost h : tick.reqs.get(0).targetHosts())
             offered.add(h.hostId);
         assertEquals(new HashSet<>(Arrays.asList("big0", "big1")), offered);
 
@@ -2376,6 +2376,28 @@ public class MaestroTests {
         assertFalse(reservations.isEmpty());
         for (String hostId : reservations.keySet())
             assertTrue(hostId, offered.contains(hostId));
+    }
+
+    @Test
+    public void aSeatTakenByALaterGroupIsNotReserved() throws Exception {
+        // The pool's one seat is free when the wide layer's group plans, so every big host is
+        // a target. A later group then takes that seat on its own idle host; grants run after
+        // all groups and must see the seat gone, or the wide layer would hold a host it can't use.
+        GateTick tick = new GateTick().pastThreshold("wide");
+        tick.limitBudgets.put("lic",
+                new Maestro.LimitBudget("lic", "lic", true, 0, 1, new HashSet<>()));
+        tick.run(mixedFarm(), seatLayer());
+        assertTrue(tick.requested("wide"));
+        assertEquals(4, tick.reqs.get(0).targetHosts().size());
+
+        Maestro.LayerCandidate narrow = gateLayer("narrow", 1, 4, 1);
+        narrow.limitIds = Collections.singletonList("lic");
+        tick.run(Collections.singletonList(gateHost("other", 32, 128, 0, 0, 0)), narrow);
+        assertEquals("the later group took the seat", 0, narrow.waitingFrameCount);
+
+        assertTrue(tick.reqs.get(0).targetHosts().isEmpty());
+        tick.s.grantReservations(tick.reqs);
+        assertTrue(map(tick.s, "reservations").isEmpty());
     }
 
 }

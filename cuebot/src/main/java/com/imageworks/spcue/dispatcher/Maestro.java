@@ -960,10 +960,10 @@ public class Maestro {
         for (ReservationRequest request : reservationReqs) {
             if (layerHoldsReservation(request.candidate.layerId)) {
                 reconcileReservationsForLayer(request.candidate, request.fullHosts,
-                        request.targetHosts);
+                        request.targetHosts());
             } else if (newGrantees < reservationMaxGrantees) {
                 reconcileReservationsForLayer(request.candidate, request.fullHosts,
-                        request.targetHosts);
+                        request.targetHosts());
                 newGrantees++;
             }
         }
@@ -3024,14 +3024,13 @@ public class Maestro {
                     occupant = occupantWidth(candidate, occupiedHosts, memPerCoreKb);
                     wide = wideEnough(width, streamW, occupant, reservationWidthRatio);
                 }
-                // A layer bound to HOST limits reserves only hosts it can get a seat on, while
-                // its cap still counts every fitting host. A held host is never released for
-                // losing its seat: seats come and go, and releasing on them would thrash.
+                // A layer bound to HOST limits reserves only hosts it can get a seat on (judged
+                // at grant time, see ReservationRequest), while its cap still counts every
+                // fitting host. A held host is never released for losing its seat: seats come
+                // and go, and releasing on them would thrash.
                 if (holdsResv || wide) {
                     reservationReqs.add(new ReservationRequest(candidate, usableHosts,
-                            limitSeatPools == null ? usableHosts
-                                    : seatedHosts(candidate, usableHosts, limitSeatPools,
-                                            limitSeats)));
+                            limitSeatPools, limitSeats));
                 }
                 if (logger.isDebugEnabled()) {
                     logger.debug("Maestro resv-candidate: layer=" + candidate.layerId + " coresMin="
@@ -4438,21 +4437,35 @@ public class Maestro {
 
     /**
      * A layer that wants reservations this tick, with the full host set of its group (the basis of
-     * its cap) and the subset it may newly reserve (the hosts it can get a seat on). Collected
-     * during placement and settled after all groups by grantReservations.
+     * its cap) and, when bound to HOST limits, its seat pools. Collected during placement and
+     * settled after all groups by grantReservations.
      */
     static final class ReservationRequest {
         final LayerCandidate candidate;
         final List<BookableHost> fullHosts;
-        final List<BookableHost> targetHosts;
+        // The layer's HOST-limit pools (null when unbound) and the tick's live seat map, which
+        // later groups keep filling after this request is made.
+        private final List<LimitBudget> limitSeatPools;
+        private final Map<String, Set<String>> limitSeats;
         // Per-tick priority-weighted lottery key (sortByPriorityLottery); higher grants first.
         double grantKey;
 
         ReservationRequest(LayerCandidate candidate, List<BookableHost> fullHosts,
-                List<BookableHost> targetHosts) {
+                List<LimitBudget> limitSeatPools, Map<String, Set<String>> limitSeats) {
             this.candidate = candidate;
             this.fullHosts = fullHosts;
-            this.targetHosts = targetHosts;
+            this.limitSeatPools = limitSeatPools;
+            this.limitSeats = limitSeats;
+        }
+
+        /**
+         * The hosts this layer may newly reserve: every host of its group, or for a layer bound to
+         * HOST limits only those that can give it a seat as the seats stand now. Called at grant
+         * time, so a seat another group took later in the tick is respected.
+         */
+        List<BookableHost> targetHosts() {
+            return limitSeatPools == null ? fullHosts
+                    : seatedHosts(candidate, fullHosts, limitSeatPools, limitSeats);
         }
     }
 
