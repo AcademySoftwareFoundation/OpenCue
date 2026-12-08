@@ -93,10 +93,18 @@ class ThreadPoolTests(unittest.TestCase):
 
     def test_queueLogsWithoutHoldingTheQueueMutex(self):
         # A log write can block (a stalled file system); the workers wait on this mutex.
+        entered = threading.Event()
         release = threading.Event()
         ran = threading.Event()
-        self.pool.queue(release.wait, None, 'busy')
+
+        def busy():
+            entered.set()
+            release.wait()
+
+        self.pool.queue(busy, None, 'busy')
         self.pool.queue(ran.set, None, 'queued')
+        # The one worker is now in busy(), so it cannot take the mutex during the probe.
+        self.assertTrue(entered.wait(5))
         mutexFreeWhenLogging = []
 
         def logDuplicate(*_):

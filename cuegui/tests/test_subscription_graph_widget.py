@@ -35,6 +35,7 @@ import opencue.wrappers.subscription
 
 import cuegui.Style
 import cuegui.SubscriptionGraphWidget
+import cuegui.ThreadPool
 
 from . import test_utils
 
@@ -152,6 +153,19 @@ class SubGraphTreeWidgetTests(unittest.TestCase):
             None, ('show01', mock.Mock(), [_sub('alloc1')], {}))
 
         self.assertEqual(0, self.tree.topLevelItemCount())
+
+    def test_refreshesOfTwoGraphsAreBothQueued(self):
+        # The panel refreshes one graph per allocation: none may be dropped as a
+        # duplicate of another.
+        app = test_utils.createApplication()
+        app.threadpool = cuegui.ThreadPool.ThreadPool(0)  # queues, runs nothing
+        self.addCleanup(setattr, app, 'threadpool', None)
+        other = cuegui.SubscriptionGraphWidget.SubGraphTreeWidget(self.parentWidget)
+
+        self.tree._update()  # pylint: disable=protected-access
+        other._update()  # pylint: disable=protected-access
+
+        self.assertEqual(2, len(app.threadpool._q_queue))  # pylint: disable=protected-access
 
 
 if __name__ == '__main__':

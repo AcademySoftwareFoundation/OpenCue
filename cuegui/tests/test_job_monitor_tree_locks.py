@@ -20,6 +20,7 @@ from __future__ import absolute_import
 from __future__ import division
 from __future__ import print_function
 
+import threading
 import unittest
 
 import mock
@@ -31,8 +32,13 @@ import opencue.wrappers.job
 
 import cuegui.JobMonitorTree
 import cuegui.Style
+import cuegui.Utils
 
 from . import test_utils
+
+
+def _job(name):
+    return opencue.wrappers.job.Job(opencue_proto.job_pb2.Job(id='id-' + name, name=name))
 
 
 class JobMonitorTreeLockTests(unittest.TestCase):
@@ -77,6 +83,47 @@ class JobMonitorTreeLockTests(unittest.TestCase):
             tree.addJob(job)
 
         self.assertEqual([True], lockFreeDuringLookup)
+
+    def test_addJobKeepsTheLatestDependentsWhenAnEarlierLookupEndsLast(self):
+        # The worker's autoload and the GUI thread can add the same job at once.
+        tree = self.jobMonitorTree
+        tree.setGroupBy('Dependent')
+        parent, b, c = _job('parent'), _job('b'), _job('c')
+        earlierStarted, releaseEarlier = threading.Event(), threading.Event()
+
+        def lookUp(jobs, active_only=True):  # pylint: disable=unused-argument
+            if threading.current_thread() is threading.main_thread():
+                return [b, c]
+            earlierStarted.set()
+            releaseEarlier.wait(5)
+            return [c]
+
+        menuActions = tree._JobMonitorTree__menuActions  # pylint: disable=protected-access
+        with mock.patch.object(menuActions.jobs(), 'getRecursiveDependentJobs',
+                               side_effect=lookUp):
+            earlier = threading.Thread(target=tree.addJob, args=(parent,))
+            earlier.start()
+            self.assertTrue(earlierStarted.wait(5))
+            tree.addJob(parent)
+            releaseEarlier.set()
+            earlier.join(5)
+
+        dependents = tree._JobMonitorTree__dependentJobs  # pylint: disable=protected-access
+        self.assertEqual([b, c], dependents[cuegui.Utils.getObjectKey(parent)])
+
+    def test_addJobStillMonitorsTheJobWhenItsDependentsCannotBeLookedUp(self):
+        tree = self.jobMonitorTree
+        tree.setGroupBy('Dependent')
+        job = _job('parent')
+
+        menuActions = tree._JobMonitorTree__menuActions  # pylint: disable=protected-access
+        with mock.patch.object(menuActions.jobs(), 'getRecursiveDependentJobs',
+                               side_effect=Exception('Job dependent not found')):
+            with self.assertRaises(Exception):
+                tree.addJob(job)
+
+        self.assertIn(cuegui.Utils.getObjectKey(job),
+                      tree._JobMonitorTree__load)  # pylint: disable=protected-access
 
 
 if __name__ == '__main__':
