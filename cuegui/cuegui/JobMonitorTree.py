@@ -489,59 +489,68 @@ class JobMonitorTree(cuegui.AbstractTreeWidget.AbstractTreeWidget):
         @type loading_from_config: bool
         """
         newJobObj = cuegui.Utils.findJob(job)
+        if not newJobObj:
+            return
+        jobKey = cuegui.Utils.getObjectKey(newJobObj)
+
+        # The dependents lookup is many cuebot calls: decide under the lock, fetch
+        # without it, then apply under it against the state as it is by then.
         self.ticksLock.lock()
         try:
-            if newJobObj:
-                jobKey = cuegui.Utils.getObjectKey(newJobObj)
-                # Skip jobs that were recently marked as not found
-                if jobKey in self.__notifiedJobsNotFound:
-                    return
-                if self.__groupByMode == "Clear":
+            wantDependents = (jobKey not in self.__notifiedJobsNotFound
+                              and self.__groupByMode != "Clear"
+                              and jobKey not in self.__reverseDependents)
+        finally:
+            self.ticksLock.unlock()
+        dep = []
+        if wantDependents:
+            # when we are adding jobs manually, we want to calculate
+            # all dependencies (active or not), so the user can see
+            # all the dependent jobs, even after the main/parent job
+            # has finished.
+            # When we're loading jobs from user config, we want to
+            # only include the active dependents. This is because
+            # the dependencies have already been calculated and
+            # listed in the config as a flat list, so attempting
+            # to re-add them will result in duplicates that will
+            # throw off the cleanup loop at the end of this method
+            dep = self.__menuActions.jobs().getRecursiveDependentJobs(
+                [newJobObj], active_only=not loading_from_config)
+            # Remove dependent if it has the same name as the job
+            # - This avoids missing jobs on MonitorJobs
+            # - Remove the parent job is necessary to avoid remove
+            # the parent job and all the dependents
+            # in the step 2 below
+            dep = [j for j in dep if j.data.name != newJobObj.data.name]
+
+        self.ticksLock.lock()
+        try:
+            # Skip jobs that were recently marked as not found
+            if jobKey in self.__notifiedJobsNotFound:
+                return
+            if self.__groupByMode == "Clear":
+                self.__load[jobKey] = newJobObj
+                self.__jobTimeLoaded[jobKey] = timestamp if timestamp else time.time()
+            else:
+                # We'll only add the new job if it's not already listed
+                # as a dependent on another job
+                if jobKey not in self.__reverseDependents:
                     self.__load[jobKey] = newJobObj
-                    self.__jobTimeLoaded[jobKey] = timestamp if timestamp else time.time()
-                else:
-                    # We'll only add the new job if it's not already listed
-                    # as a dependent on another job
-                    if jobKey not in self.__reverseDependents:
-                        self.__load[jobKey] = newJobObj
+                    self.__dependentJobs[jobKey] = dep
+                    # we'll also store a reversed dictionary for
+                    # dependencies with the dependent as key and the main
+                    # job as the value, this will be used in step 2
+                    # below to remove jobs that are added here
+                    # as dependents
+                    for j in dep:
+                        depKey = cuegui.Utils.getObjectKey(j)
+                        self.__reverseDependents[depKey] = newJobObj
+                        self.__jobTimeLoaded[depKey] = time.time()
+                    self.__jobTimeLoaded[jobKey] = time.time()
 
-                        # when we are adding jobs manually, we want to calculate
-                        # all dependencies (active or not), so the user can see
-                        # all the dependent jobs, even after the main/parent job
-                        # has finished.
-                        # When we're loading jobs from user config, we want to
-                        # only include the active dependents. This is because
-                        # the dependencies have already been calculated and
-                        # listed in the config as a flat list, so attempting
-                        # to re-add them will result in duplicates that will
-                        # throw off the cleanup loop at the end of this method
-                        active_only = not loading_from_config
-                        dep = self.__menuActions.jobs(
-                        ).getRecursiveDependentJobs([newJobObj],
-                                                    active_only=active_only)
-
-                        # Remove dependent if it has the same name as the job
-                        # - This avoids missing jobs on MonitorJobs
-                        # - Remove the parent job is necessary to avoid remove
-                        # the parent job and all the dependents
-                        # in the step 2 below
-                        dep = [j for j in dep if j.data.name != newJobObj.data.name]
-
-                        self.__dependentJobs[jobKey] = dep
-                        # we'll also store a reversed dictionary for
-                        # dependencies with the dependent as key and the main
-                        # job as the value, this will be used in step 2
-                        # below to remove jobs that are added here
-                        # as dependents
-                        for j in dep:
-                            depKey = cuegui.Utils.getObjectKey(j)
-                            self.__reverseDependents[depKey] = newJobObj
-                            self.__jobTimeLoaded[depKey] = time.time()
-                        self.__jobTimeLoaded[jobKey] = time.time()
-
-                    for j in self.__reverseDependents:
-                        if j in self.__load:
-                            del self.__load[j]
+                for j in self.__reverseDependents:
+                    if j in self.__load:
+                        del self.__load[j]
         finally:
             self.ticksLock.unlock()
 
