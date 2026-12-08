@@ -959,9 +959,11 @@ public class Maestro {
         int newGrantees = 0;
         for (ReservationRequest request : reservationReqs) {
             if (layerHoldsReservation(request.candidate.layerId)) {
-                reconcileReservationsForLayer(request.candidate, request.fullHosts);
+                reconcileReservationsForLayer(request.candidate, request.fullHosts,
+                        request.targetHosts);
             } else if (newGrantees < reservationMaxGrantees) {
-                reconcileReservationsForLayer(request.candidate, request.fullHosts);
+                reconcileReservationsForLayer(request.candidate, request.fullHosts,
+                        request.targetHosts);
                 newGrantees++;
             }
         }
@@ -3022,13 +3024,14 @@ public class Maestro {
                     occupant = occupantWidth(candidate, occupiedHosts, memPerCoreKb);
                     wide = wideEnough(width, streamW, occupant, reservationWidthRatio);
                 }
-                // A layer bound to HOST limits reserves only hosts it can get a seat on. A held
-                // host is never released for losing its seat: seats come and go, and releasing
-                // on them would thrash.
+                // A layer bound to HOST limits reserves only hosts it can get a seat on, while
+                // its cap still counts every fitting host. A held host is never released for
+                // losing its seat: seats come and go, and releasing on them would thrash.
                 if (holdsResv || wide) {
-                    reservationReqs.add(new ReservationRequest(candidate, limitSeatPools == null
-                            ? usableHosts
-                            : seatedHosts(candidate, usableHosts, limitSeatPools, limitSeats)));
+                    reservationReqs.add(new ReservationRequest(candidate, usableHosts,
+                            limitSeatPools == null ? usableHosts
+                                    : seatedHosts(candidate, usableHosts, limitSeatPools,
+                                            limitSeats)));
                 }
                 if (logger.isDebugEnabled()) {
                     logger.debug("Maestro resv-candidate: layer=" + candidate.layerId + " coresMin="
@@ -3538,8 +3541,12 @@ public class Maestro {
      * deadlock the class, since a draining host runs its owner and then frees up. So a layer sheds
      * hosts only when its own demand falls ({@link #releaseSurplusReservations}) and claims more,
      * up to its cap headroom, via {@link #pickReservationTarget}.
+     *
+     * {@code hosts} is the group's full host set, the basis for sizing and the cap; new grants are
+     * drawn only from {@code targets}, its subset the layer can get a seat on.
      */
-    private void reconcileReservationsForLayer(LayerCandidate candidate, List<BookableHost> hosts) {
+    private void reconcileReservationsForLayer(LayerCandidate candidate, List<BookableHost> hosts,
+            List<BookableHost> targets) {
         List<String> mine = new ArrayList<>();
         for (Map.Entry<String, Reservation> entry : reservations.entrySet()) {
             if (entry.getValue().layerId.equals(candidate.layerId))
@@ -3581,7 +3588,7 @@ public class Maestro {
             int headroom = Math.max(0, capTotal - reservedByOthers - have);
             int want = Math.min(need - have, headroom);
             for (int index = 0; index < want; index++) {
-                BookableHost host = pickReservationTarget(candidate, hosts);
+                BookableHost host = pickReservationTarget(candidate, targets);
                 if (host == null)
                     break; // no free eligible host
                 reservations.put(host.hostId, new Reservation(candidate.layerId, candidate.priority,
@@ -4250,8 +4257,8 @@ public class Maestro {
         public long memIdle;
         public int gpusIdle;
         public long gpuMemIdle;
-        // Current running proc count. Used as the "soonest-to-free" heuristic
-        // for reservation target selection.
+        // Frames running on the host (its proc rows). The "soonest-to-free" heuristic for
+        // reservation targets and the denominator of occupantWidth.
         public int runningProcs;
         public String tagsRaw;
         public String os;
@@ -4430,18 +4437,22 @@ public class Maestro {
 
 
     /**
-     * A layer that wants reservations this tick, with the full host set of its group. Collected
+     * A layer that wants reservations this tick, with the full host set of its group (the basis of
+     * its cap) and the subset it may newly reserve (the hosts it can get a seat on). Collected
      * during placement and settled after all groups by grantReservations.
      */
     static final class ReservationRequest {
         final LayerCandidate candidate;
         final List<BookableHost> fullHosts;
+        final List<BookableHost> targetHosts;
         // Per-tick priority-weighted lottery key (sortByPriorityLottery); higher grants first.
         double grantKey;
 
-        ReservationRequest(LayerCandidate candidate, List<BookableHost> fullHosts) {
+        ReservationRequest(LayerCandidate candidate, List<BookableHost> fullHosts,
+                List<BookableHost> targetHosts) {
             this.candidate = candidate;
             this.fullHosts = fullHosts;
+            this.targetHosts = targetHosts;
         }
     }
 

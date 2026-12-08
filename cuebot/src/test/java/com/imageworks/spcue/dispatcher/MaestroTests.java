@@ -2351,8 +2351,14 @@ public class MaestroTests {
         assertEquals("capacity", map(tick.s, "waitReasonByLayer").get("wide"));
         assertTrue("debt accrues", tick.debt("wide") > 300_000L);
         assertTrue(tick.requested("wide"));
-        for (Maestro.BookableHost h : tick.reqs.get(0).fullHosts)
+        for (Maestro.BookableHost h : tick.reqs.get(0).targetHosts)
             assertEquals("only the seated host is offered", "big0", h.hostId);
+
+        // The cap counts every fitting host (floor(0.5 * 5) = 2), not just the one seated
+        // host (floor(0.5 * 1) = 0), so the seated host is reserved.
+        tick.s.grantReservations(tick.reqs);
+        Map<String, Object> reservations = map(tick.s, "reservations");
+        assertEquals(Collections.singleton("big0"), reservations.keySet());
     }
 
     @Test
@@ -2361,7 +2367,7 @@ public class MaestroTests {
         tick.limitBudgets.put("lic", fullSeats("big0", "big1"));
         tick.run(mixedFarm(), seatLayer());
         Set<String> offered = new HashSet<>();
-        for (Maestro.BookableHost h : tick.reqs.get(0).fullHosts)
+        for (Maestro.BookableHost h : tick.reqs.get(0).targetHosts)
             offered.add(h.hostId);
         assertEquals(new HashSet<>(Arrays.asList("big0", "big1")), offered);
 

@@ -252,7 +252,8 @@ conservative backfill):
   it but can't give it a seat: its fit is judged only on hosts it can get a
   seat on. When it reserves it
   targets only hosts it can get a seat on: hosts already holding the seat, or
-  any host while seats remain. A host it already holds is not released if its
+  any host while seats remain. Its reservation cap still counts every fitting
+  host in the group, so one seated host is not capped to zero. A host it already holds is not released if its
   seat goes away; seat counts fluctuate and releasing on them would thrash.
 - **Width gate (which layers may reserve).** A reservation exists to drain a
   host for a frame that starves because **smaller competitors take freed cores
