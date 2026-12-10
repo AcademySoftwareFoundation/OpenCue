@@ -301,12 +301,14 @@ class MatcherMonitorTree(cuegui.AbstractTreeWidget.AbstractTreeWidget):
                 "Are you sure you want to delete all matchers?",
                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
             if result == QtWidgets.QMessageBox.Yes:
-                self._itemsLock.lockForWrite()
+                # Copy under the lock; never hold it across a cuebot call.
+                self._itemsLock.lockForRead()
                 try:
-                    for item in list(self._items.values()):
-                        item.rpcObject.delete()
+                    rpcObjects = [item.rpcObject for item in self._items.values()]
                 finally:
                     self._itemsLock.unlock()
+                for rpcObject in rpcObjects:
+                    rpcObject.delete()
                 self.removeAllItems()
 
     def addMultipleMatchers(self):
@@ -576,12 +578,14 @@ class ActionMonitorTree(cuegui.AbstractTreeWidget.AbstractTreeWidget):
                                                 "Are you sure you want to delete all actions?",
                                                 QtWidgets.QMessageBox.Yes|QtWidgets.QMessageBox.No)
             if result == QtWidgets.QMessageBox.Yes:
-                self._itemsLock.lockForWrite()
+                # Copy under the lock; never hold it across a cuebot call.
+                self._itemsLock.lockForRead()
                 try:
-                    for item in list(self._items.values()):
-                        item.rpcObject.delete()
+                    rpcObjects = [item.rpcObject for item in self._items.values()]
                 finally:
                     self._itemsLock.unlock()
+                for rpcObject in rpcObjects:
+                    rpcObject.delete()
                 self.removeAllItems()
 
     def tick(self):

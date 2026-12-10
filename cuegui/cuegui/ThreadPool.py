@@ -116,35 +116,44 @@ class ThreadPool(QtCore.QObject):
             self.__threads[i].start()
 
     def queue(self, callable_to_queue, callback, comment, *args):
-        """Queues up a callable to be run from within a separate thread of execution."""
-        self._q_mutex.lock()
+        """Queues up a callable to be run from within a separate thread of execution.
+
+        Nothing that can block (thread start, logging) runs under the queue mutex: the
+        workers and the GUI thread all wait on it."""
         if not self.__started:
             self.start()
-        if len(self._q_queue) <= self.__max_queue:
-            # Check if this is a duplicate refresh task for the same widget
-            is_duplicate = False
-            for existing_task in self._q_queue:
-                if existing_task[2] == comment:
-                    is_duplicate = True
-                    break
+        log = None
+        self._q_mutex.lock()
+        try:
+            if len(self._q_queue) <= self.__max_queue:
+                # Check if this is a duplicate refresh task for the same widget
+                is_duplicate = False
+                for existing_task in self._q_queue:
+                    if existing_task[2] == comment:
+                        is_duplicate = True
+                        break
 
-            if not is_duplicate:
-                self._q_queue.append((callable_to_queue, callback, comment, args))
+                if not is_duplicate:
+                    self._q_queue.append((callable_to_queue, callback, comment, args))
+                else:
+                    # Task already queued, skip adding duplicate
+                    log = (logger.debug, ("Skipping duplicate task: %s", comment))
             else:
-                # Task already queued, skip adding duplicate
-                logger.debug("Skipping duplicate task: %s", comment)
-        else:
-            # Track dropped tasks to avoid spamming logs
-            if comment not in self._dropped_tasks:
-                self._dropped_tasks[comment] = 0
-            self._dropped_tasks[comment] += 1
+                # Track dropped tasks to avoid spamming logs
+                if comment not in self._dropped_tasks:
+                    self._dropped_tasks[comment] = 0
+                self._dropped_tasks[comment] += 1
 
-            # Only log every 10th drop for the same task to reduce log spam
-            if self._dropped_tasks[comment] % 10 == 1:
-                logger.warning("Queue length exceeds %s. Dropped task %d times: %s",
-                             self.__max_queue, self._dropped_tasks[comment], comment)
-        self._q_mutex.unlock()
+                # Only log every 10th drop for the same task to reduce log spam
+                if self._dropped_tasks[comment] % 10 == 1:
+                    log = (logger.warning,
+                           ("Queue length exceeds %s. Dropped task %d times: %s",
+                            self.__max_queue, self._dropped_tasks[comment], comment))
+        finally:
+            self._q_mutex.unlock()
         self._q_empty.wakeAll()
+        if log:
+            log[0](*log[1])
 
     def local(self, callable_to_queue, callback, comment, *args):
         """Executes a callable then immediately executes a callback, if given."""
@@ -202,30 +211,33 @@ class ThreadPool(QtCore.QObject):
             self.__parent = parent
             # pylint: disable=unused-private-member
             self.__name = name
-            self.__running = False
+            # Set here, never in run(): a stop() that comes before run() starts must hold.
+            self.__running = True
 
         # pylint: disable=protected-access
         # pylint: disable=missing-function-docstring
         def run(self):
-            self.__running = True
             while self.__running:
 
                 work = None
+                error = None
                 self.__parent._q_mutex.lock()
                 try:
                     if self.__parent._q_queue:
                         work = self.__parent._q_queue.pop(0)
-                    else:
+                    elif self.__running:  # re-checked under the mutex stop() sets it under
                         self.__parent._q_empty.wait(self.__parent._q_mutex)
                 except IndexError as e:
-                    logger.error("IndexError: Tried to pop from an empty queue: %s", e)
+                    error = ("IndexError: Tried to pop from an empty queue: %s", e)
                 except RuntimeError as e:
-                    logger.error("RuntimeError: Threading issue while waiting for queue: %s", e)
+                    error = ("RuntimeError: Threading issue while waiting for queue: %s", e)
                 # Fallback for unexpected issues
                 except Exception as e:
-                    logger.error("Unexpected error fetching work from queue: %s", e)
+                    error = ("Unexpected error fetching work from queue: %s", e)
                 finally:
                     self.__parent._q_mutex.unlock()
+                if error:  # logged without the mutex: a log write can block
+                    logger.error(*error)
 
                 if not work:
                     continue
@@ -272,6 +284,12 @@ class ThreadPool(QtCore.QObject):
             logger.debug("Thread Stopping")
 
         def stop(self):
-            """Stops the worker thread."""
-            self.__running = False
-            self.__parent._q_empty.wakeAll()
+            """Stops the worker thread. The flag is set and the wake sent under the queue
+            mutex: between a worker's check of the flag and its wait, a wake sent without
+            it is lost and the worker waits forever."""
+            self.__parent._q_mutex.lock()
+            try:
+                self.__running = False
+                self.__parent._q_empty.wakeAll()
+            finally:
+                self.__parent._q_mutex.unlock()
