@@ -23,6 +23,7 @@ from __future__ import print_function
 from builtins import str
 from builtins import map
 from collections import namedtuple
+import sys
 import time
 
 import grpc
@@ -531,6 +532,7 @@ class CueJobMonitorTree(cuegui.AbstractTreeWidget.AbstractTreeWidget):
         of all updated item ids"""
         if rpcObjects is None:
             return
+        failed = False
         self._itemsLock.lockForWrite()
         self.__sortingPaused = False
         # pylint: disable=broad-except
@@ -557,12 +559,14 @@ class CueJobMonitorTree(cuegui.AbstractTreeWidget.AbstractTreeWidget):
             self.verticalScrollBar().setValue(scrolled)
             self.redraw()
         except Exception:
-            logger.warning("Failed to process update.", exc_info=True)
+            failed = sys.exc_info()
         finally:
             if self.__sortingPaused:
                 self.__sortingPaused = False
                 self.setSortingEnabled(True)
             self._itemsLock.unlock()
+        if failed:  # logged without the lock: a log write can block
+            logger.warning("Failed to process update.", exc_info=failed)
 
     def __pauseSorting(self):
         """Disables sorting until the end of the reconcile."""
