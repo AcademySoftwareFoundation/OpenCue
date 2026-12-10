@@ -59,6 +59,9 @@ func TestCounters(t *testing.T) {
 	m.APIError(scaler.TargetGitHub, "generate_jit")
 	m.APIError(scaler.TargetGitHub, "generate_jit")
 	m.ListenerRestarted("p", "session_conflict")
+	m.OffersLost("p", 2)
+	m.OffersLost("p", 1)
+	m.SetHeldOffers("p", 4)
 
 	for _, tc := range []struct {
 		name string
@@ -72,6 +75,8 @@ func TestCounters(t *testing.T) {
 		{"api cuebot", testutil.ToFloat64(m.apiErrors.WithLabelValues("cuebot", "list_jobs")), 1},
 		{"api github", testutil.ToFloat64(m.apiErrors.WithLabelValues("github", "generate_jit")), 2},
 		{"restarts", testutil.ToFloat64(m.listenerRestarts.WithLabelValues("p", "session_conflict")), 1},
+		{"offers lost", testutil.ToFloat64(m.offersLost.WithLabelValues("p")), 3},
+		{"held offers", testutil.ToFloat64(m.heldOffers.WithLabelValues("p")), 4},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("%s = %v, want %v", tc.name, tc.got, tc.want)
@@ -87,10 +92,14 @@ func TestHistograms(t *testing.T) {
 	m.RunnerOnline("p", 25*time.Second)
 	m.RunnerOnline("p", 2*time.Minute)
 	m.JobStarted("p", 40*time.Minute)
+	m.JobAcquired("p", 150*time.Second)
 
 	h := histogram(t, m, "gha_scaler_dispatch_latency_seconds")
 	if h.GetSampleCount() != 2 || h.GetSampleSum() != 145 {
 		t.Errorf("dispatch latency count, sum = %d, %v, want 2, 145", h.GetSampleCount(), h.GetSampleSum())
+	}
+	if h := histogram(t, m, "gha_scaler_acquire_latency_seconds"); h.GetSampleCount() != 1 || h.GetSampleSum() != 150 {
+		t.Errorf("acquire latency count, sum = %d, %v, want 1, 150", h.GetSampleCount(), h.GetSampleSum())
 	}
 	want := `
 # HELP gha_scaler_job_wait_seconds Time a GitHub job waited from being queued to being assigned a runner.

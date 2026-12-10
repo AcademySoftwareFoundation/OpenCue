@@ -88,6 +88,9 @@ type fakeGitHub struct {
 	messages    []string // message queue bodies, served once each
 	acked       []int
 	acquired    []int64
+	// dropLabels makes created scale sets keep only their first label, like
+	// GitHub versions without multi-label scale sets.
+	dropLabels bool
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
@@ -176,6 +179,9 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		var s scaleset.RunnerScaleSet
 		decode(f.t, r, &s)
 		s.ID = 100 + len(f.scaleSets)
+		if f.dropLabels {
+			s.Labels = s.Labels[:1]
+		}
 		f.scaleSets[s.Name] = &s
 		f.created = append(f.created, s)
 		reply(w, http.StatusOK, s)
@@ -439,7 +445,7 @@ func wantScaleSet(name string, id int) scaleset.RunnerScaleSet {
 		ID:            id,
 		Name:          name,
 		RunnerGroupID: groupID,
-		Labels:        []scaleset.Label{{Name: name, Type: "System"}},
+		Labels:        []scaleset.Label{{Name: name, Type: "System"}, {Name: "self-hosted", Type: "System"}},
 		RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
 	}
 }
@@ -453,6 +459,11 @@ func TestEnsureScaleSet(t *testing.T) {
 		{name: "create", wantCreate: true},
 		{name: "existing", existing: &scaleset.RunnerScaleSet{
 			ID: 5, Name: profile, RunnerGroupID: groupID,
+			Labels:        []scaleset.Label{{Name: profile, Type: "System"}, {Name: "self-hosted", Type: "System"}},
+			RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
+		}},
+		{name: "missing label", wantUpdt: true, existing: &scaleset.RunnerScaleSet{
+			ID: 5, Name: profile, RunnerGroupID: groupID,
 			Labels:        []scaleset.Label{{Name: profile, Type: "System"}},
 			RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
 		}},
@@ -463,7 +474,7 @@ func TestEnsureScaleSet(t *testing.T) {
 		}},
 		{name: "drifted settings", wantUpdt: true, existing: &scaleset.RunnerScaleSet{
 			ID: 5, Name: profile, RunnerGroupID: groupID,
-			Labels: []scaleset.Label{{Name: profile, Type: "System"}},
+			Labels: []scaleset.Label{{Name: profile, Type: "System"}, {Name: "self-hosted", Type: "System"}},
 		}},
 	}
 	for _, tt := range tests {
@@ -473,7 +484,7 @@ func TestEnsureScaleSet(t *testing.T) {
 				f.scaleSets[profile] = tt.existing
 			}
 			c := newTestClient(t, f)
-			got, err := c.EnsureScaleSet(context.Background(), profile)
+			got, err := c.EnsureScaleSet(context.Background(), profile, []string{"self-hosted"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -497,6 +508,16 @@ func TestEnsureScaleSet(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestEnsureScaleSetDroppedLabels(t *testing.T) {
+	f := newFakeGitHub(t)
+	f.dropLabels = true
+	c := newTestClient(t, f)
+	if _, err := c.EnsureScaleSet(context.Background(), profile, []string{"self-hosted"}); err == nil ||
+		!strings.Contains(err.Error(), "extra scale set labels") {
+		t.Errorf("EnsureScaleSet() = %v, want an error about dropped labels", err)
 	}
 }
 
@@ -611,16 +632,28 @@ func TestListRunnersEmpty(t *testing.T) {
 	}
 }
 
-// recordingScaler records messages and, on the nth, cancels listening or
-// fails if there is no cancel func.
+// recordingScaler records messages, acquires every offered job and, on the
+// nth message, cancels listening or fails if there is no cancel func.
 type recordingScaler struct {
-	n      int
-	cancel context.CancelFunc
-	msgs   []*scaleset.RunnerScaleSetMessage
+	n        int
+	cancel   context.CancelFunc
+	msgs     []*scaleset.RunnerScaleSetMessage
+	acquired []int64
 }
 
-func (s *recordingScaler) Scale(_ context.Context, msg *scaleset.RunnerScaleSetMessage) error {
+func (s *recordingScaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage, acq Acquirer) error {
 	s.msgs = append(s.msgs, msg)
+	if len(msg.JobAvailableMessages) > 0 {
+		var ids []int64
+		for _, j := range msg.JobAvailableMessages {
+			ids = append(ids, j.RunnerRequestID)
+		}
+		got, err := acq.AcquireJobs(ctx, ids)
+		if err != nil {
+			return err
+		}
+		s.acquired = append(s.acquired, got...)
+	}
 	if len(s.msgs) == s.n {
 		if s.cancel == nil {
 			return errScale
@@ -700,8 +733,8 @@ func TestListen(t *testing.T) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !slices.Equal(f.acquired, []int64{11}) {
-		t.Errorf("acquired jobs = %v, want [11]", f.acquired)
+	if !slices.Equal(f.acquired, []int64{11}) || !slices.Equal(s.acquired, []int64{11}) {
+		t.Errorf("acquired jobs = %v, returned %v, want [11] through the session", f.acquired, s.acquired)
 	}
 	if !slices.Equal(f.acked, []int{9}) {
 		t.Errorf("acked messages = %v, want [9]", f.acked)

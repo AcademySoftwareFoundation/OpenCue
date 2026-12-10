@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -74,8 +75,6 @@ type Cuebot struct {
 
 // RunnerSettings are the per-profile settings that can be inherited from defaults.
 type RunnerSettings struct {
-	// Image is the runner container image passed to the frame.
-	Image string `yaml:"image"`
 	// Entrypoint is the frame command that launches the runner.
 	Entrypoint string `yaml:"entrypoint"`
 	// Tags are OpenCue host tags the runner layer requires.
@@ -90,15 +89,23 @@ type RunnerSettings struct {
 	IdleTimeout time.Duration `yaml:"idleTimeout"`
 	// MaxSubmitPerTick caps the jobs submitted per scale event.
 	MaxSubmitPerTick int `yaml:"maxSubmitPerTick"`
+	// OverflowAfter, when set, makes the profile overflow capacity: it holds
+	// job offers instead of acquiring them, launches a runner for an offer
+	// still queued after OverflowAfter, and acquires it only once a runner is
+	// online and idle. Zero acquires every offer immediately.
+	OverflowAfter time.Duration `yaml:"overflowAfter"`
 }
 
 // Profile is a runner resource shape, backed by one GitHub scale set.
 type Profile struct {
 	// Name is the scale set name, used as runs-on label and OpenCue shot.
-	Name       string `yaml:"name"`
-	Cores      int    `yaml:"cores"`
-	Memory     Memory `yaml:"memory"`
-	MaxRunners int    `yaml:"maxRunners"`
+	Name string `yaml:"name"`
+	// Labels are extra scale set labels on top of Name, e.g. self-hosted.
+	Labels     []string `yaml:"labels"`
+	Cores      int      `yaml:"cores"`
+	Memory     Memory   `yaml:"memory"`
+	GPUs       int      `yaml:"gpus"`
+	MaxRunners int      `yaml:"maxRunners"`
 
 	RunnerSettings `yaml:",inline"`
 }
@@ -142,13 +149,13 @@ func (c *Config) applyDefaults() {
 	d := c.Defaults
 	for i := range c.Profiles {
 		p := &c.Profiles[i].RunnerSettings
-		setDefault(&p.Image, d.Image)
 		setDefault(&p.Entrypoint, d.Entrypoint)
 		setDefault(&p.Timeout, d.Timeout)
 		setDefault(&p.TimeoutLLU, d.TimeoutLLU)
 		setDefault(&p.StartupTimeout, d.StartupTimeout)
 		setDefault(&p.IdleTimeout, d.IdleTimeout)
 		setDefault(&p.MaxSubmitPerTick, d.MaxSubmitPerTick)
+		setDefault(&p.OverflowAfter, d.OverflowAfter)
 		// An explicit empty list ("tags: []") clears the default tags.
 		if p.Tags == nil {
 			p.Tags = d.Tags
@@ -218,6 +225,7 @@ func (c *Config) Validate() error {
 		fail("profiles: at least one profile required")
 	}
 	seen := make(map[string]bool)
+	labelSets := make(map[string]string)
 	for i, p := range c.Profiles {
 		field := fmt.Sprintf("profiles[%d] (%s)", i, p.Name)
 		if err := naming.ValidateProfile(p.Name); err != nil {
@@ -227,6 +235,13 @@ func (c *Config) Validate() error {
 			fail("%s: duplicate profile name", field)
 		}
 		seen[p.Name] = true
+		if len(p.Labels) > 0 {
+			key := strings.Join(normalizeLabels(p.Labels), ",")
+			if other, ok := labelSets[key]; ok {
+				fail("%s: same labels as profile %s", field, other)
+			}
+			labelSets[key] = p.Name
+		}
 		for _, err := range p.validate() {
 			errs = append(errs, fmt.Errorf("%s: %w", field, err))
 		}
@@ -252,8 +267,18 @@ func (p *Profile) validate() []error {
 	if p.MaxRunners <= 0 {
 		fail("maxRunners: must be positive")
 	}
-	if p.Image == "" {
-		fail("image: required")
+	if p.GPUs < 0 {
+		fail("gpus: must not be negative")
+	}
+	seen := map[string]bool{p.Name: true}
+	for _, l := range normalizeLabels(p.Labels) {
+		switch {
+		case !labelRE.MatchString(l):
+			fail("labels: %q must be non-empty without spaces or commas", l)
+		case seen[l]:
+			fail("labels: %q is repeated or the profile name", l)
+		}
+		seen[l] = true
 	}
 	if p.Entrypoint == "" {
 		fail("entrypoint: required")
@@ -279,7 +304,55 @@ func (p *Profile) validate() []error {
 	if p.MaxSubmitPerTick <= 0 {
 		fail("maxSubmitPerTick: must be positive")
 	}
+	if p.OverflowAfter < 0 {
+		fail("overflowAfter: must not be negative")
+	}
 	return errs
+}
+
+// labelRE matches the runner labels the scaler accepts.
+var labelRE = regexp.MustCompile(`^[^\s,]+$`)
+
+// ScaleSetLabels returns the labels of the profile's scale set: its name,
+// then Labels.
+func (p *Profile) ScaleSetLabels() []string {
+	return append([]string{p.Name}, p.Labels...)
+}
+
+// normalizeLabels returns labels lowercased and sorted. GitHub matches labels
+// case-insensitively.
+func normalizeLabels(labels []string) []string {
+	out := make([]string, len(labels))
+	for i, l := range labels {
+		out[i] = strings.ToLower(l)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Route returns the name of the profile a job requesting labels belongs to:
+// of the profiles whose scale set labels include every requested label, the
+// one with the fewest labels, the first listed on a tie. It reports false if
+// no profile covers the request.
+func Route(profiles []Profile, labels []string) (string, bool) {
+	best, bestLen := -1, 0
+	for i := range profiles {
+		have := normalizeLabels(profiles[i].ScaleSetLabels())
+		covers := true
+		for _, l := range labels {
+			if _, found := slices.BinarySearch(have, strings.ToLower(l)); !found {
+				covers = false
+				break
+			}
+		}
+		if covers && (best < 0 || len(have) < bestLen) {
+			best, bestLen = i, len(have)
+		}
+	}
+	if best < 0 {
+		return "", false
+	}
+	return profiles[best].Name, true
 }
 
 // isOrgURL reports whether s is an http(s) URL whose path is a single

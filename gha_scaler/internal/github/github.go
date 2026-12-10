@@ -32,9 +32,9 @@ import (
 // Client is the subset of GitHub the scaler uses.
 type Client interface {
 	// EnsureScaleSet returns the scale set called name in the configured
-	// runner group, creating it or updating its settings as needed. Its only
-	// label is its name.
-	EnsureScaleSet(ctx context.Context, name string) (ScaleSet, error)
+	// runner group, creating it or updating its settings as needed. Its labels
+	// are name followed by labels.
+	EnsureScaleSet(ctx context.Context, name string, labels []string) (ScaleSet, error)
 	// GenerateJIT registers an offline runner called runnerName in the scale
 	// set and returns its single-use JIT config.
 	GenerateJIT(ctx context.Context, scaleSetID int, runnerName string) (JIT, error)
@@ -57,15 +57,27 @@ type Scaler interface {
 	// Scale is called once with the session statistics when listening starts
 	// (MessageID listener.InitialMessageID), then once per long poll: with the
 	// queued message, or after an empty poll with the last statistics and
-	// MessageID EmptyPollMessageID. msg and msg.Statistics are never nil, and
-	// every job in msg.JobAvailableMessages has been acquired. Calls are never
-	// concurrent for one scale set.
+	// MessageID EmptyPollMessageID. msg and msg.Statistics are never nil.
+	// Calls are never concurrent for one scale set.
+	//
+	// Offered jobs (msg.JobAvailableMessages) are not acquired: the Scaler
+	// acquires the ones it wants through acq, during the call or later. acq
+	// is the listener's message session; it is safe for concurrent use and
+	// stops working once Listen returns.
 	//
 	// A message is acked only after Scale returns nil. An error stops Listen
 	// without acking, so the message is redelivered when a listener polls
 	// again; Scale must tolerate seeing a message twice. ctx is Listen's and
 	// is canceled on shutdown.
-	Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error
+	Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage, acq Acquirer) error
+}
+
+// Acquirer acquires jobs offered to a scale set.
+type Acquirer interface {
+	// AcquireJobs binds the jobs with the given runner request IDs to the
+	// scale set and returns the IDs it acquired. A job missing from the
+	// result is no longer available, e.g. another runner took it.
+	AcquireJobs(ctx context.Context, requestIDs []int64) ([]int64, error)
 }
 
 // EmptyPollMessageID is the MessageID of the message passed to Scaler.Scale

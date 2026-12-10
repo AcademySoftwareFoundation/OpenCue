@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // Package app wires the scaler together: it runs one listener and one janitor
-// per profile, and serves metrics and health checks over HTTP.
+// per profile, plus an overflow loop for overflow profiles, and serves
+// metrics and health checks over HTTP.
 package app
 
 import (
@@ -41,6 +42,9 @@ const (
 	// JanitorInterval is the default time between janitor passes. The
 	// janitor's timeouts are minutes, so a minute's resolution is enough.
 	JanitorInterval = time.Minute
+	// OverflowInterval is the default time between overflow passes, which age
+	// held offers and acquire them for idle runners between listener messages.
+	OverflowInterval = 10 * time.Second
 	// MinBackoff and MaxBackoff are the default bounds of the delay before
 	// restarting a failed listener.
 	MinBackoff = time.Second
@@ -72,6 +76,8 @@ type Options struct {
 
 	// JanitorInterval defaults to JanitorInterval.
 	JanitorInterval time.Duration
+	// OverflowInterval defaults to OverflowInterval.
+	OverflowInterval time.Duration
 	// MinBackoff defaults to MinBackoff.
 	MinBackoff time.Duration
 	// MaxBackoff defaults to MaxBackoff.
@@ -91,6 +97,7 @@ type App struct {
 type profile struct {
 	name       string
 	maxRunners int
+	overflow   bool
 	scaleSet   github.ScaleSet
 	scaler     *scaler.ProfileScaler
 	// ready is set while the profile's listener holds an open session.
@@ -104,13 +111,16 @@ func New(ctx context.Context, o Options) (*App, error) {
 		o.Logger = slog.Default()
 	}
 	setDefault(&o.JanitorInterval, JanitorInterval)
+	setDefault(&o.OverflowInterval, OverflowInterval)
 	setDefault(&o.MinBackoff, MinBackoff)
 	setDefault(&o.MaxBackoff, MaxBackoff)
 	setDefault(&o.ConflictWindow, ConflictWindow)
 
 	a := &App{opts: o, logger: o.Logger, now: time.Now}
-	for _, p := range o.Config.Profiles {
-		ss, err := o.GitHub.EnsureScaleSet(ctx, p.Name)
+	profiles := o.Config.Profiles
+	route := func(labels []string) (string, bool) { return config.Route(profiles, labels) }
+	for _, p := range profiles {
+		ss, err := o.GitHub.EnsureScaleSet(ctx, p.Name, p.Labels)
 		if err != nil {
 			return nil, fmt.Errorf("profile %q: ensuring scale set: %w", p.Name, err)
 		}
@@ -118,6 +128,7 @@ func New(ctx context.Context, o Options) (*App, error) {
 		a.profiles = append(a.profiles, &profile{
 			name:       p.Name,
 			maxRunners: p.MaxRunners,
+			overflow:   p.OverflowAfter > 0,
 			scaleSet:   ss,
 			scaler: scaler.New(scaler.Options{
 				Profile:  p,
@@ -125,6 +136,7 @@ func New(ctx context.Context, o Options) (*App, error) {
 				ScaleSet: ss,
 				GitHub:   o.GitHub,
 				Cue:      o.Cue,
+				Route:    route,
 				Logger:   o.Logger,
 				Observer: o.Metrics,
 			}),
@@ -209,6 +221,12 @@ func (a *App) runProfiles(ctx context.Context) error {
 			p.scaler.RunJanitor(ctx, a.opts.JanitorInterval)
 			return nil
 		})
+		if p.overflow {
+			g.Go(func() error {
+				p.scaler.RunOverflow(ctx, a.opts.OverflowInterval)
+				return nil
+			})
+		}
 	}
 	return g.Wait()
 }
@@ -267,9 +285,9 @@ type readyScaler struct {
 	ready *atomic.Bool
 }
 
-func (s readyScaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
+func (s readyScaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage, acq github.Acquirer) error {
 	s.ready.Store(true)
-	return s.Scaler.Scale(ctx, msg)
+	return s.Scaler.Scale(ctx, msg, acq)
 }
 
 // backoff is a capped exponential backoff with jitter.

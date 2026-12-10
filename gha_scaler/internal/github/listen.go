@@ -56,22 +56,22 @@ func (c *ScalesetClient) Listen(ctx context.Context, scaleSet ScaleSet, maxRunne
 	if err != nil {
 		return fmt.Errorf("scale set %q: %w", scaleSet.Name, err)
 	}
-	err = l.Run(ctx, &acquiringScaler{scaler: s, session: session})
+	err = l.Run(ctx, &statsScaler{scaler: s, session: session})
 	if ctx.Err() != nil {
 		return nil
 	}
 	return fmt.Errorf("scale set %q: listener: %w", scaleSet.Name, err)
 }
 
-// acquiringScaler adapts a Scaler to the listener: it acquires every available
-// job and replaces empty polls with the last statistics.
-type acquiringScaler struct {
+// statsScaler adapts a Scaler to the listener: it replaces empty polls with
+// the last statistics and hands the Scaler the session to acquire jobs.
+type statsScaler struct {
 	scaler  Scaler
-	session listener.Client
+	session Acquirer
 	stats   *scaleset.RunnerScaleSetStatistic
 }
 
-func (a *acquiringScaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
+func (a *statsScaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
 	if msg == nil {
 		if a.stats == nil {
 			return nil
@@ -85,17 +85,7 @@ func (a *acquiringScaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSe
 	}
 	m := *msg
 	m.Statistics = a.stats
-
-	if len(m.JobAvailableMessages) > 0 {
-		ids := make([]int64, len(m.JobAvailableMessages))
-		for i, j := range m.JobAvailableMessages {
-			ids[i] = j.RunnerRequestID
-		}
-		if _, err := a.session.AcquireJobs(ctx, ids); err != nil {
-			return fmt.Errorf("acquiring jobs: %w", err)
-		}
-	}
-	return a.scaler.Scale(ctx, &m)
+	return a.scaler.Scale(ctx, &m, a.session)
 }
 
 // demoteInfo is a slog handler that logs info records at debug.

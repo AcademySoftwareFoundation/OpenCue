@@ -45,7 +45,6 @@ var (
 		Memory:     16 << 30,
 		MaxRunners: 10,
 		RunnerSettings: config.RunnerSettings{
-			Image:            "runner:latest",
 			Entrypoint:       "/entrypoint.sh",
 			Timeout:          60 * time.Minute,
 			TimeoutLLU:       20 * time.Minute,
@@ -233,6 +232,9 @@ type fakeObserver struct {
 	apiErrors map[string]int
 	online    []time.Duration
 	jobWaits  []time.Duration
+	held      int
+	lost      int
+	acquired  []time.Duration
 }
 
 func newFakeObserver() *fakeObserver {
@@ -279,16 +281,63 @@ func (o *fakeObserver) JobStarted(_ string, d time.Duration) {
 	o.jobWaits = append(o.jobWaits, d)
 }
 
+func (o *fakeObserver) SetHeldOffers(_ string, n int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.held = n
+}
+
+func (o *fakeObserver) OffersLost(_ string, n int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.lost += n
+}
+
+func (o *fakeObserver) JobAcquired(_ string, d time.Duration) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.acquired = append(o.acquired, d)
+}
+
 func (o *fakeObserver) APIError(t Target, op string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.apiErrors[string(t)+"/"+op]++
 }
 
+// fakeAcquirer acquires the requested jobs, except those in taken, which
+// another runner got first.
+type fakeAcquirer struct {
+	log *callLog
+	mu  sync.Mutex
+
+	taken    map[int64]bool
+	acquired []int64
+	err      error
+}
+
+func (a *fakeAcquirer) AcquireJobs(_ context.Context, ids []int64) ([]int64, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.log.add("acquire %v", ids)
+	if a.err != nil {
+		return nil, a.err
+	}
+	var got []int64
+	for _, id := range ids {
+		if !a.taken[id] {
+			got = append(got, id)
+		}
+	}
+	a.acquired = append(a.acquired, got...)
+	return got, nil
+}
+
 type harness struct {
 	s     *ProfileScaler
 	cue   *fakeCue
 	gh    *fakeGitHub
+	acq   *fakeAcquirer
 	obs   *fakeObserver
 	clock *fakeClock
 	log   *callLog
@@ -300,6 +349,7 @@ func newHarness(t *testing.T, p config.Profile) *harness {
 	h := &harness{
 		cue:   &fakeCue{log: log},
 		gh:    &fakeGitHub{log: log, removeErr: map[any]error{}},
+		acq:   &fakeAcquirer{log: log, taken: map[int64]bool{}},
 		obs:   newFakeObserver(),
 		clock: &fakeClock{t: epoch},
 		log:   log,
@@ -323,7 +373,7 @@ func (h *harness) scale(t *testing.T, assigned int) {
 	err := h.s.Scale(t.Context(), &scaleset.RunnerScaleSetMessage{
 		MessageID:  github.EmptyPollMessageID,
 		Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: assigned},
-	})
+	}, h.acq)
 	if err != nil {
 		t.Fatalf("Scale: %v", err)
 	}

@@ -47,7 +47,6 @@ const MaxJITConfigChunks = 16
 const (
 	EnvJITConfigCount  = "GHA_JITCONFIG_COUNT"
 	EnvJITConfigPrefix = "GHA_JITCONFIG_"
-	EnvRunnerImage     = "GHA_RUNNER_IMAGE"
 )
 
 // LayerName is the name of the runner job's only layer.
@@ -100,6 +99,7 @@ type layer struct {
 	Cores      string `xml:"cores"`
 	Threadable bool   `xml:"threadable"`
 	Memory     string `xml:"memory"`
+	GPUs       int    `xml:"gpus,omitempty"`
 	Timeout    int    `xml:"timeout"`
 	TimeoutLLU int    `xml:"timeout_llu"`
 	Tags       string `xml:"tags,omitempty"`
@@ -113,14 +113,10 @@ type key struct {
 // Render returns the job spec XML for r, ready for JobInterface.LaunchSpec.
 func Render(r Runner) (string, error) {
 	p := r.Profile
-	if len(p.Image) > MaxEnvValueLen {
-		return "", fmt.Errorf("image is %d bytes, Cuebot stores at most %d", len(p.Image), MaxEnvValueLen)
-	}
 	env, err := jitConfigEnv(r.JITConfig)
 	if err != nil {
 		return "", err
 	}
-	env = append(env, key{Name: EnvRunnerImage, Value: p.Image})
 	s := spec{
 		Facility: r.Facility,
 		Show:     r.Show,
@@ -145,9 +141,10 @@ func Render(r Runner) (string, error) {
 				// units (1/100 of a core).
 				Cores: fmt.Sprintf("%d.0", p.Cores),
 				// A threadable layer may be booked more cores than it asks for;
-				// the container gets exactly the profile's reservation.
+				// the job containers get exactly the profile's reservation.
 				Threadable: false,
 				Memory:     p.Memory.JobSpec(),
+				GPUs:       p.GPUs,
 				Timeout:    int(p.Timeout / time.Minute),
 				TimeoutLLU: int(p.TimeoutLLU / time.Minute),
 				Tags:       strings.Join(p.Tags, " | "),

@@ -20,10 +20,19 @@
 // listener message, and Janitor periodically retires runners that are dead,
 // stuck starting, idle above demand, or registered without a job.
 //
+// A profile with OverflowAfter set is overflow capacity for other runners
+// matching the same labels. It holds the jobs offered to its scale set instead
+// of acquiring them, launches a runner for each offer still queued after
+// OverflowAfter, and acquires offers only once its runners are online and
+// idle, so a job never waits for a farm runner it would not otherwise have
+// waited for. Overflow runs on every listener message and every
+// Overflow call in between, since offers age without new messages.
+//
 // Decisions are recomputed from Cuebot and GitHub on every call. The only
 // in-memory state is the set of recently launched runners not yet listed by
-// Cuebot, how long running runners have been idle, and which runners have been
-// seen online; losing it on restart delays some kills at worst.
+// Cuebot, how long running runners have been idle, which runners have been
+// seen online, and the held and recently acquired offers. Losing it on restart
+// delays some kills at worst, and for overflow profiles forgets held offers.
 package scaler
 
 import (
@@ -32,6 +41,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -55,6 +65,9 @@ const (
 	OrphanGrace = LaunchTTL + time.Minute
 	// CallTimeout bounds each GitHub or Cuebot call.
 	CallTimeout = 30 * time.Second
+	// MaxOfferAge is how long an offer is held at most. GitHub fails jobs
+	// queued for 24 hours.
+	MaxOfferAge = 24 * time.Hour
 )
 
 // Options configures a ProfileScaler.
@@ -65,6 +78,11 @@ type Options struct {
 	ScaleSet github.ScaleSet
 	GitHub   github.Client
 	Cue      cue.Client
+	// Route returns the profile a job requesting labels belongs to (see
+	// config.Route). The scaler ignores offers routed to another profile; an
+	// offer no profile covers is taken, since GitHub matched it to this scale
+	// set. Nil takes every offer.
+	Route func(labels []string) (profile string, ok bool)
 	// Logger defaults to slog.Default.
 	Logger *slog.Logger
 	// Observer defaults to NopObserver.
@@ -81,6 +99,7 @@ type ProfileScaler struct {
 	scaleSet github.ScaleSet
 	gh       github.Client
 	cue      cue.Client
+	route    func([]string) (string, bool)
 	logger   *slog.Logger
 	obs      Observer
 	now      func() time.Time
@@ -88,9 +107,18 @@ type ProfileScaler struct {
 	started time.Time
 
 	mu sync.Mutex
-	// desired is the desired count of the last Scale call; valid once haveDesired.
+	// desired is the desired count of the last reconcile; valid once haveDesired.
 	desired     int
 	haveDesired bool
+	// stats are the scale set statistics of the last Scale call.
+	stats scaleset.RunnerScaleSetStatistic
+	// acq acquires jobs through the listener's current session.
+	acq github.Acquirer
+	// offers maps the request IDs of held offers to their queue time.
+	offers map[int64]time.Time
+	// acquired maps the request IDs of offers acquired against idle runners
+	// to when, until a runner starts the job or LaunchTTL passes.
+	acquired map[int64]time.Time
 	// lastMessageID is the highest listener message ID seen, to skip redeliveries.
 	lastMessageID int
 	// launched maps recently launched runner names not yet listed by Cuebot
@@ -122,6 +150,7 @@ func New(o Options) *ProfileScaler {
 		scaleSet:   o.ScaleSet,
 		gh:         o.GitHub,
 		cue:        o.Cue,
+		route:      o.Route,
 		logger:     o.Logger.With("profile", o.Profile.Name),
 		obs:        o.Observer,
 		now:        o.Now,
@@ -129,33 +158,90 @@ func New(o Options) *ProfileScaler {
 		launched:   make(map[string]time.Time),
 		idleSince:  make(map[string]time.Time),
 		seenOnline: make(map[string]bool),
+		offers:     make(map[int64]time.Time),
+		acquired:   make(map[int64]time.Time),
 	}
 }
 
-// Scale implements github.Scaler. It sets the desired runner count to the
-// scale set's assigned jobs, capped at the profile's MaxRunners, then submits
-// runners up to it, at most MaxSubmitPerTick per call, or kills the newest
-// waiting jobs above it. Running jobs are left to the janitor.
+// Scale implements github.Scaler. It takes the offers routed to this profile:
+// it acquires them right away, or for an overflow profile holds them. Then it
+// reconciles: it sets the desired runner count to the scale set's assigned
+// jobs, plus for an overflow profile the held offers past OverflowAfter,
+// capped at the profile's MaxRunners, and submits runners up to it, at most
+// MaxSubmitPerTick per call, or kills the newest waiting jobs above it.
+// Running jobs are left to the janitor.
 //
 // A Scale error stops the listener, so Scale fails only for a malformed
-// message. GitHub and Cuebot failures are logged and reported to the Observer
+// message or failing to acquire offers right away, which redelivers them.
+// Other GitHub and Cuebot failures are logged and reported to the Observer
 // instead: the next poll, at most a long poll away, reconciles again.
-func (s *ProfileScaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
+func (s *ProfileScaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage, acq github.Acquirer) error {
 	if msg == nil || msg.Statistics == nil {
 		return errors.New("scale message without statistics")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// An empty poll repeats the last statistics, which lack the jobs acquired
+	// since; keep the scaler's own copy then.
+	if msg.MessageID != github.EmptyPollMessageID || !s.haveDesired {
+		s.stats = *msg.Statistics
+	}
+	s.acq = acq
 	s.observeJobsStarted(msg)
-	desired := min(msg.Statistics.TotalAssignedJobs, s.profile.MaxRunners)
+	s.forgetOffers(msg)
+	if err := s.takeOffers(ctx, msg); err != nil {
+		return err
+	}
+	s.reconcile(ctx)
+	return nil
+}
+
+// Overflow reconciles an overflow profile between listener messages, as its
+// held offers age: it acquires aged offers against idle runners and launches
+// runners for the rest. It does nothing before the first Scale call, for a
+// profile without OverflowAfter, or without held offers.
+func (s *ProfileScaler) Overflow(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.haveDesired || !s.overflow() || len(s.offers) == 0 {
+		return
+	}
+	s.reconcile(ctx)
+}
+
+// RunOverflow runs Overflow every interval until ctx is canceled.
+func (s *ProfileScaler) RunOverflow(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.Overflow(ctx)
+		}
+	}
+}
+
+func (s *ProfileScaler) overflow() bool { return s.profile.OverflowAfter > 0 }
+
+// reconcile acquires aged offers against idle runners, then submits or kills
+// waiting jobs to meet the desired count.
+func (s *ProfileScaler) reconcile(ctx context.Context) {
+	if s.overflow() {
+		s.expireOffers()
+		s.acquireForIdle(ctx)
+	}
+	desired := min(s.stats.TotalAssignedJobs+s.agedOffers(), s.profile.MaxRunners)
 	s.desired, s.haveDesired = desired, true
 	s.obs.SetDesired(s.profile.Name, desired)
+	s.obs.SetHeldOffers(s.profile.Name, len(s.offers))
 
 	// Without the in-flight count, any submission could overshoot.
 	jobs, ok := s.listJobs(ctx)
 	if !ok {
-		return nil
+		return
 	}
 	switch inflight := s.countInflight(jobs).Total(); {
 	case desired > inflight:
@@ -163,7 +249,169 @@ func (s *ProfileScaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetM
 	case desired < inflight:
 		s.scaleDown(ctx, jobs, inflight-desired)
 	}
+}
+
+// owns reports whether an offer requesting labels belongs to this profile.
+func (s *ProfileScaler) owns(labels []string) bool {
+	if s.route == nil {
+		return true
+	}
+	name, ok := s.route(labels)
+	return !ok || name == s.profile.Name
+}
+
+// forgetOffers drops held and acquired offers whose job the message reports
+// assigned, started or finished.
+func (s *ProfileScaler) forgetOffers(msg *scaleset.RunnerScaleSetMessage) {
+	for _, j := range msg.JobAssignedMessages {
+		delete(s.offers, j.RunnerRequestID)
+	}
+	for _, j := range msg.JobStartedMessages {
+		delete(s.offers, j.RunnerRequestID)
+		delete(s.acquired, j.RunnerRequestID)
+	}
+	for _, j := range msg.JobCompletedMessages {
+		delete(s.offers, j.RunnerRequestID)
+		delete(s.acquired, j.RunnerRequestID)
+	}
+}
+
+// takeOffers acquires the offers in msg that belong to this profile, or for
+// an overflow profile holds them. It is idempotent, since a message whose
+// Scale failed is redelivered.
+func (s *ProfileScaler) takeOffers(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
+	var now []*scaleset.JobAvailable
+	for _, j := range msg.JobAvailableMessages {
+		if !s.owns(j.RequestLabels) {
+			continue
+		}
+		if !s.overflow() {
+			now = append(now, j)
+			continue
+		}
+		if _, ok := s.acquired[j.RunnerRequestID]; ok {
+			continue
+		}
+		if _, ok := s.offers[j.RunnerRequestID]; !ok {
+			queued := j.QueueTime
+			if queued.IsZero() {
+				queued = s.now()
+			}
+			s.offers[j.RunnerRequestID] = queued
+		}
+	}
+	if len(now) == 0 {
+		return nil
+	}
+	ids := make([]int64, len(now))
+	for i, j := range now {
+		ids[i] = j.RunnerRequestID
+	}
+	ctx, cancel := context.WithTimeout(ctx, CallTimeout)
+	defer cancel()
+	got, err := s.acq.AcquireJobs(ctx, ids)
+	if err != nil {
+		s.obs.APIError(TargetGitHub, "acquire_jobs")
+		return fmt.Errorf("acquiring jobs: %w", err)
+	}
+	acquired := make(map[int64]bool, len(got))
+	for _, id := range got {
+		acquired[id] = true
+	}
+	for _, j := range now {
+		if acquired[j.RunnerRequestID] && !j.QueueTime.IsZero() {
+			s.obs.JobAcquired(s.profile.Name, s.now().Sub(j.QueueTime))
+		}
+	}
 	return nil
+}
+
+// agedOffers counts the held offers queued for at least OverflowAfter, capped
+// at the scale set's available jobs: an offer another runner took no longer
+// counts there, even though the scaler only learns it when acquiring fails.
+func (s *ProfileScaler) agedOffers() int {
+	if !s.overflow() {
+		return 0
+	}
+	return min(len(s.agedOfferIDs()), s.stats.TotalAvailableJobs)
+}
+
+// agedOfferIDs returns the held offers queued for at least OverflowAfter,
+// oldest first.
+func (s *ProfileScaler) agedOfferIDs() []int64 {
+	now := s.now()
+	var ids []int64
+	for id, queued := range s.offers {
+		if now.Sub(queued) >= s.profile.OverflowAfter {
+			ids = append(ids, id)
+		}
+	}
+	slices.SortFunc(ids, func(a, b int64) int {
+		return cmp.Or(s.offers[a].Compare(s.offers[b]), cmp.Compare(a, b))
+	})
+	return ids
+}
+
+// expireOffers drops held offers past MaxOfferAge, and acquired offers no
+// runner started within LaunchTTL.
+func (s *ProfileScaler) expireOffers() {
+	now := s.now()
+	maps.DeleteFunc(s.offers, func(_ int64, queued time.Time) bool { return now.Sub(queued) > MaxOfferAge })
+	maps.DeleteFunc(s.acquired, func(_ int64, at time.Time) bool { return now.Sub(at) > LaunchTTL })
+}
+
+// acquireForIdle acquires aged offers, oldest first, at most one per online
+// idle runner not already promised an acquired job. Offers GitHub no longer
+// returns were taken by another runner and are dropped.
+func (s *ProfileScaler) acquireForIdle(ctx context.Context) {
+	aged := s.agedOfferIDs()
+	if len(aged) == 0 || s.acq == nil {
+		return
+	}
+	runners, ok := s.listRunners(ctx)
+	if !ok {
+		return
+	}
+	idle := -len(s.acquired)
+	for _, r := range runners {
+		if r.Online && !r.Busy {
+			idle++
+		}
+	}
+	if idle <= 0 {
+		return
+	}
+	ids := aged[:min(idle, len(aged))]
+	callCtx, cancel := context.WithTimeout(ctx, CallTimeout)
+	got, err := s.acq.AcquireJobs(callCtx, ids)
+	cancel()
+	if err != nil {
+		s.apiError(TargetGitHub, "acquire_jobs", err)
+		return
+	}
+	now := s.now()
+	for _, id := range got {
+		if queued, ok := s.offers[id]; ok {
+			s.obs.JobAcquired(s.profile.Name, now.Sub(queued))
+		}
+		delete(s.offers, id)
+		s.acquired[id] = now
+	}
+	lost := 0
+	for _, id := range ids {
+		if _, ok := s.offers[id]; ok {
+			delete(s.offers, id)
+			lost++
+		}
+	}
+	if lost > 0 {
+		s.obs.OffersLost(s.profile.Name, lost)
+	}
+	// The next message's statistics count them; until then the runners they
+	// went to are still wanted.
+	s.stats.TotalAssignedJobs += len(got)
+	s.stats.TotalAvailableJobs = max(s.stats.TotalAvailableJobs-len(ids), 0)
+	s.logger.Info("acquired held offers", "acquired", len(got), "lost", lost)
 }
 
 // observeJobsStarted reports job wait times and marks the runners that started

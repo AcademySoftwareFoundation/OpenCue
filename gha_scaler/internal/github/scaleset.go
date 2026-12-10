@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -109,13 +110,16 @@ func (c *ScalesetClient) resolveRunnerGroup(ctx context.Context, name string) (i
 }
 
 // EnsureScaleSet implements Client.
-func (c *ScalesetClient) EnsureScaleSet(ctx context.Context, name string) (ScaleSet, error) {
+func (c *ScalesetClient) EnsureScaleSet(ctx context.Context, name string, labels []string) (ScaleSet, error) {
 	want := scaleset.RunnerScaleSet{
 		Name:          name,
 		RunnerGroupID: c.runnerGroupID,
 		Labels:        []scaleset.Label{{Name: name, Type: "System"}},
 		// Ephemeral runners must not spend their single job self-updating.
 		RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
+	}
+	for _, l := range labels {
+		want.Labels = append(want.Labels, scaleset.Label{Name: l, Type: "System"})
 	}
 	got, err := c.ss.GetRunnerScaleSet(ctx, c.runnerGroupID, name)
 	switch {
@@ -133,21 +137,30 @@ func (c *ScalesetClient) EnsureScaleSet(ctx context.Context, name string) (Scale
 		}
 		c.logger.Info("updated scale set", "name", name, "id", id)
 	}
+	// GitHub versions without multi-label scale sets drop extra labels silently.
+	if !sameLabels(got.Labels, want.Labels) {
+		return ScaleSet{}, fmt.Errorf("scale set %q: GitHub kept labels %v, want %v; it may not support extra scale set labels",
+			name, labelNames(got.Labels), labelNames(want.Labels))
+	}
 	return ScaleSet{ID: got.ID, Name: name, RunnerGroupID: c.runnerGroupID}, nil
 }
 
 // drifted reports whether got differs from want in any setting the scaler owns.
 func drifted(got, want *scaleset.RunnerScaleSet) bool {
-	if got.RunnerGroupID != want.RunnerGroupID || got.RunnerSetting != want.RunnerSetting ||
-		len(got.Labels) != len(want.Labels) {
-		return true
+	return got.RunnerGroupID != want.RunnerGroupID || got.RunnerSetting != want.RunnerSetting ||
+		!sameLabels(got.Labels, want.Labels)
+}
+
+func sameLabels(got, want []scaleset.Label) bool {
+	return slices.EqualFunc(got, want, func(a, b scaleset.Label) bool { return a.Name == b.Name })
+}
+
+func labelNames(labels []scaleset.Label) []string {
+	names := make([]string, len(labels))
+	for i, l := range labels {
+		names[i] = l.Name
 	}
-	for i, l := range got.Labels {
-		if l.Name != want.Labels[i].Name {
-			return true
-		}
-	}
-	return false
+	return names
 }
 
 // GenerateJIT implements Client.

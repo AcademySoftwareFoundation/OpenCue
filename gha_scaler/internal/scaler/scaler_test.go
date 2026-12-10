@@ -256,7 +256,7 @@ func TestScaleTransientErrorsReturnNil(t *testing.T) {
 
 func TestScaleRejectsMessageWithoutStatistics(t *testing.T) {
 	h := newHarness(t, profile)
-	if err := h.s.Scale(t.Context(), &scaleset.RunnerScaleSetMessage{MessageID: 1}); err == nil {
+	if err := h.s.Scale(t.Context(), &scaleset.RunnerScaleSetMessage{MessageID: 1}, h.acq); err == nil {
 		t.Error("Scale succeeded without statistics")
 	}
 }
@@ -277,7 +277,7 @@ func TestScaleObservesJobsStartedOnce(t *testing.T) {
 		}},
 	}
 	for range 2 {
-		if err := h.s.Scale(t.Context(), msg); err != nil {
+		if err := h.s.Scale(t.Context(), msg, h.acq); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -296,7 +296,7 @@ func TestScaleAndJanitorSerialized(t *testing.T) {
 		wg.Go(func() {
 			if i%2 == 0 {
 				msg := &scaleset.RunnerScaleSetMessage{Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: i % 5}}
-				if err := h.s.Scale(t.Context(), msg); err != nil {
+				if err := h.s.Scale(t.Context(), msg, h.acq); err != nil {
 					t.Error(err)
 				}
 			} else {

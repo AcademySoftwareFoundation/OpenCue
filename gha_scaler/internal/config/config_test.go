@@ -35,7 +35,6 @@ cuebot:
   user: ci-runner
   uid: 6100
 defaults:
-  image: runner:1
   entrypoint: /entrypoint.sh
   tags: [gha]
   timeout: 60m
@@ -61,15 +60,48 @@ func TestLoadExample(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Profiles) != 2 {
-		t.Fatalf("got %d profiles, want 2", len(cfg.Profiles))
+	if len(cfg.Profiles) != 3 {
+		t.Fatalf("got %d profiles, want 3", len(cfg.Profiles))
 	}
-	big := cfg.Profiles[1]
-	if big.Timeout != 120*time.Minute || big.TimeoutLLU != 20*time.Minute || big.Memory != 64*GiB {
-		t.Errorf("unexpected profile %+v", big)
+	gpu := cfg.Profiles[2]
+	if gpu.GPUs != 2 || gpu.OverflowAfter != 2*time.Minute || gpu.Memory != 32*GiB ||
+		!reflect.DeepEqual(gpu.ScaleSetLabels(), []string{"opencue-overflow-gpu", "self-hosted", "gpu"}) {
+		t.Errorf("unexpected profile %+v", gpu)
 	}
 	if cfg.Server.Listen != ":9090" {
 		t.Errorf("listen = %q", cfg.Server.Listen)
+	}
+}
+
+func TestRoute(t *testing.T) {
+	profiles := []Profile{
+		{Name: "by-name"},
+		{Name: "overflow-gpu", Labels: []string{"self-hosted", "gpu"}},
+		{Name: "overflow", Labels: []string{"self-hosted"}},
+		{Name: "overflow-highmem", Labels: []string{"self-hosted", "highmem"}},
+	}
+	tests := []struct {
+		labels []string
+		want   string
+	}{
+		{[]string{"self-hosted"}, "overflow"},
+		{[]string{"Self-Hosted"}, "overflow"},
+		{[]string{"self-hosted", "gpu"}, "overflow-gpu"},
+		{[]string{"self-hosted", "highmem"}, "overflow-highmem"},
+		{[]string{"by-name"}, "by-name"},
+		{[]string{"self-hosted", "overflow-gpu"}, "overflow-gpu"},
+		{[]string{"self-hosted", "gpu", "highmem"}, ""},
+		{[]string{"linux"}, ""},
+	}
+	for _, tt := range tests {
+		got, ok := Route(profiles, tt.labels)
+		if got != tt.want || ok != (tt.want != "") {
+			t.Errorf("Route(%v) = %q, %v; want %q", tt.labels, got, ok, tt.want)
+		}
+	}
+	// Without a plain profile, a plain job goes to the first covering profile.
+	if got, _ := Route(profiles[1:2], []string{"self-hosted"}); got != "overflow-gpu" {
+		t.Errorf("Route without plain profile = %q, want overflow-gpu", got)
 	}
 }
 
@@ -93,7 +125,6 @@ func TestDefaultsMerge(t *testing.T) {
     cores: 1
     memory: 512Mi
     maxRunners: 1
-    image: other:2
     entrypoint: /other.sh
     tags: [big, gpu]
     timeout: 120m
@@ -101,18 +132,20 @@ func TestDefaultsMerge(t *testing.T) {
     startupTimeout: 1m
     idleTimeout: 30s
     maxSubmitPerTick: 2
+    overflowAfter: 2m
   - {name: no-tags, cores: 1, memory: 1Gi, maxRunners: 1, tags: []}
 server: {listen: "127.0.0.1:8080"}
 `)
 	inherited := RunnerSettings{
-		Image: "runner:1", Entrypoint: "/entrypoint.sh", Tags: []string{"gha"},
+		Entrypoint: "/entrypoint.sh", Tags: []string{"gha"},
 		Timeout: 60 * time.Minute, TimeoutLLU: 20 * time.Minute,
 		StartupTimeout: 10 * time.Minute, IdleTimeout: 5 * time.Minute, MaxSubmitPerTick: 10,
 	}
 	overridden := RunnerSettings{
-		Image: "other:2", Entrypoint: "/other.sh", Tags: []string{"big", "gpu"},
+		Entrypoint: "/other.sh", Tags: []string{"big", "gpu"},
 		Timeout: 120 * time.Minute, TimeoutLLU: 30 * time.Minute,
 		StartupTimeout: time.Minute, IdleTimeout: 30 * time.Second, MaxSubmitPerTick: 2,
+		OverflowAfter: 2 * time.Minute,
 	}
 	noTags := inherited
 	noTags.Tags = []string{}
@@ -186,7 +219,18 @@ func TestValidate(t *testing.T) {
 		{"cores", func(c *Config) { c.Profiles[0].Cores = 0 }, "cores"},
 		{"memory", func(c *Config) { c.Profiles[0].Memory = 0 }, "memory"},
 		{"max runners", func(c *Config) { c.Profiles[0].MaxRunners = -1 }, "maxRunners"},
-		{"image", func(c *Config) { c.Profiles[0].Image = "" }, "image"},
+		{"gpus", func(c *Config) { c.Profiles[0].GPUs = -1 }, "gpus"},
+		{"empty label", func(c *Config) { c.Profiles[0].Labels = []string{""} }, "labels"},
+		{"label with comma", func(c *Config) { c.Profiles[0].Labels = []string{"a,b"} }, "labels"},
+		{"repeated label", func(c *Config) { c.Profiles[0].Labels = []string{"gpu", "GPU"} }, "repeated"},
+		{"label is the name", func(c *Config) { c.Profiles[0].Labels = []string{"small-4c16g"} }, "repeated"},
+		{"same label set", func(c *Config) {
+			c.Profiles[0].Labels = []string{"self-hosted", "gpu"}
+			other := c.Profiles[0]
+			other.Name, other.Labels = "other", []string{"GPU", "self-hosted"}
+			c.Profiles = append(c.Profiles, other)
+		}, "profiles[1] (other): same labels as profile small-4c16g"},
+		{"overflowAfter", func(c *Config) { c.Profiles[0].OverflowAfter = -time.Second }, "overflowAfter"},
 		{"entrypoint", func(c *Config) { c.Profiles[0].Entrypoint = "" }, "entrypoint"},
 		{"tag too short", func(c *Config) { c.Profiles[0].Tags = []string{"ci"} }, "tags"},
 		{"tag with pipe", func(c *Config) { c.Profiles[0].Tags = []string{"gha|big"} }, "tags"},

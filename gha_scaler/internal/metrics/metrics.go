@@ -38,6 +38,9 @@ type Metrics struct {
 	killed           *prometheus.CounterVec
 	dispatchLatency  *prometheus.HistogramVec
 	jobWait          *prometheus.HistogramVec
+	heldOffers       *prometheus.GaugeVec
+	offersLost       *prometheus.CounterVec
+	acquireLatency   *prometheus.HistogramVec
 	apiErrors        *prometheus.CounterVec
 	listenerRestarts *prometheus.CounterVec
 }
@@ -81,6 +84,22 @@ func New(version string) *Metrics {
 			Help:      "Time a GitHub job waited from being queued to being assigned a runner.",
 			Buckets:   []float64{5, 10, 20, 30, 60, 90, 120, 180, 300, 600, 900, 1200, 1800, 2700, 3600},
 		}, []string{"profile"}),
+		heldOffers: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: namespace,
+			Name:      "held_offers",
+			Help:      "Job offers an overflow profile holds without having acquired them.",
+		}, []string{"profile"}),
+		offersLost: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      "offers_lost_total",
+			Help:      "Held job offers another runner took before the profile acquired them.",
+		}, []string{"profile"}),
+		acquireLatency: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: namespace,
+			Name:      "acquire_latency_seconds",
+			Help:      "Time a GitHub job was queued before the profile acquired it.",
+			Buckets:   []float64{1, 5, 10, 30, 60, 90, 120, 180, 300, 600, 900, 1200, 1800, 2700, 3600},
+		}, []string{"profile"}),
 		apiErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "api_errors_total",
@@ -104,7 +123,8 @@ func New(version string) *Metrics {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		buildInfo,
 		m.desired, m.inflight, m.submitted, m.killed,
-		m.dispatchLatency, m.jobWait, m.apiErrors, m.listenerRestarts,
+		m.dispatchLatency, m.jobWait, m.heldOffers, m.offersLost, m.acquireLatency,
+		m.apiErrors, m.listenerRestarts,
 	)
 	return m
 }
@@ -145,6 +165,21 @@ func (m *Metrics) RunnerOnline(profile string, sinceSubmit time.Duration) {
 // JobStarted implements scaler.Observer.
 func (m *Metrics) JobStarted(profile string, wait time.Duration) {
 	m.jobWait.WithLabelValues(profile).Observe(wait.Seconds())
+}
+
+// SetHeldOffers implements scaler.Observer.
+func (m *Metrics) SetHeldOffers(profile string, n int) {
+	m.heldOffers.WithLabelValues(profile).Set(float64(n))
+}
+
+// OffersLost implements scaler.Observer.
+func (m *Metrics) OffersLost(profile string, n int) {
+	m.offersLost.WithLabelValues(profile).Add(float64(n))
+}
+
+// JobAcquired implements scaler.Observer.
+func (m *Metrics) JobAcquired(profile string, wait time.Duration) {
+	m.acquireLatency.WithLabelValues(profile).Observe(wait.Seconds())
 }
 
 // APIError implements scaler.Observer.

@@ -13,7 +13,6 @@
     <env>
       <key name="GHA_JITCONFIG_COUNT">1</key>
       <key name="GHA_JITCONFIG_0">eyJydW5uZXIiOiJ4In0=</key>
-      <key name="GHA_RUNNER_IMAGE">registry.example.internal/ci/actions-runner:2.330</key>
     </env>
     <layers>
       <layer name="runner" type="Render">

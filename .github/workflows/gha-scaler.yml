@@ -46,8 +46,8 @@ jobs:
           go tool cover -func=coverage.out
 
       # shellcheck comes with the Ubuntu runner image.
-      - name: Check the runner entrypoint
-        run: shellcheck runner/entrypoint.sh
+      - name: Check the runner scripts
+        run: shellcheck runner/entrypoint.sh runner/gc.sh
 
       - name: Upload coverage report
         uses: actions/upload-artifact@v7

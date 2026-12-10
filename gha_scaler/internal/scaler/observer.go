@@ -35,6 +35,15 @@ type Observer interface {
 	// JobStarted reports how long a GitHub job waited from being queued to
 	// being assigned a runner.
 	JobStarted(profile string, wait time.Duration)
+	// SetHeldOffers reports the job offers an overflow profile holds without
+	// having acquired them.
+	SetHeldOffers(profile string, n int)
+	// OffersLost counts held offers that another runner took before the
+	// profile could acquire them.
+	OffersLost(profile string, n int)
+	// JobAcquired reports how long a GitHub job was queued before the profile
+	// acquired it.
+	JobAcquired(profile string, wait time.Duration)
 	// APIError counts a failed call to target.
 	APIError(target Target, op string)
 }
@@ -114,6 +123,15 @@ func (NopObserver) RunnerOnline(string, time.Duration) {}
 
 // JobStarted implements Observer.
 func (NopObserver) JobStarted(string, time.Duration) {}
+
+// SetHeldOffers implements Observer.
+func (NopObserver) SetHeldOffers(string, int) {}
+
+// OffersLost implements Observer.
+func (NopObserver) OffersLost(string, int) {}
+
+// JobAcquired implements Observer.
+func (NopObserver) JobAcquired(string, time.Duration) {}
 
 // APIError implements Observer.
 func (NopObserver) APIError(Target, string) {}

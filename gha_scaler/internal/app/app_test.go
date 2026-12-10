@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -45,7 +46,7 @@ func openSession(ctx context.Context, s github.Scaler) error {
 	err := s.Scale(ctx, &scaleset.RunnerScaleSetMessage{
 		MessageID:  listener.InitialMessageID,
 		Statistics: &scaleset.RunnerScaleSetStatistic{},
-	})
+	}, nil)
 	if err != nil {
 		return err
 	}
@@ -67,12 +68,19 @@ type fakeGitHub struct {
 	mu      sync.Mutex
 	scripts map[string][]listenFunc
 	calls   map[string]int
+	labels  map[string][]string
 }
 
-func (f *fakeGitHub) EnsureScaleSet(_ context.Context, name string) (github.ScaleSet, error) {
+func (f *fakeGitHub) EnsureScaleSet(_ context.Context, name string, labels []string) (github.ScaleSet, error) {
 	if f.ensureErr != nil {
 		return github.ScaleSet{}, f.ensureErr
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.labels == nil {
+		f.labels = make(map[string][]string)
+	}
+	f.labels[name] = labels
 	return github.ScaleSet{ID: len(name), Name: name}, nil
 }
 
@@ -204,6 +212,21 @@ func TestNewEnsureScaleSetError(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), `profile "p"`) {
 		t.Fatalf("New error = %v, want a profile p error", err)
+	}
+}
+
+func TestNewEnsuresScaleSetLabels(t *testing.T) {
+	cfg := testConfig("plain", "overflow")
+	cfg.Profiles[1].Labels = []string{"self-hosted"}
+	gh := &fakeGitHub{}
+	if _, err := New(t.Context(), Options{Config: cfg, GitHub: gh}); err != nil {
+		t.Fatal(err)
+	}
+	if got := gh.labels["overflow"]; !slices.Equal(got, []string{"self-hosted"}) {
+		t.Errorf("overflow labels = %v, want [self-hosted]", got)
+	}
+	if got := gh.labels["plain"]; len(got) != 0 {
+		t.Errorf("plain labels = %v, want none", got)
 	}
 }
 

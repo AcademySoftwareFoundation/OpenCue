@@ -45,9 +45,8 @@ func testRunner() Runner {
 			Memory:     16 * config.GiB,
 			MaxRunners: 40,
 			RunnerSettings: config.RunnerSettings{
-				Image:      "registry.example.internal/ci/actions-runner:2.330",
 				Entrypoint: "/opt/gha-runner/entrypoint.sh",
-				Tags:       []string{"gha", "rootless"},
+				Tags:       []string{"gha", "ghagpu"},
 				Timeout:    60 * time.Minute,
 				TimeoutLLU: 20 * time.Minute,
 			},
@@ -64,10 +63,14 @@ func TestRenderGolden(t *testing.T) {
 	multiChunk := testRunner()
 	multiChunk.JITConfig = strings.Repeat("A", MaxEnvValueLen) + strings.Repeat("B", MaxEnvValueLen) + "C"
 
+	gpu := testRunner()
+	gpu.Profile.GPUs = 2
+
 	for name, r := range map[string]Runner{
 		"runner.xml":             testRunner(),
 		"runner_no_tags.xml":     noTags,
 		"runner_multi_chunk.xml": multiChunk,
+		"runner_gpus.xml":        gpu,
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := Render(r)
@@ -134,18 +137,17 @@ func reassemble(t *testing.T, env map[string]string) (string, int) {
 func TestRenderEscapesEnv(t *testing.T) {
 	r := testRunner()
 	r.JITConfig = `a<b>c&d"e'f]]>`
-	r.Profile.Image = `img:"1"&<2>`
 	got, err := Render(r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(got, r.JITConfig) || strings.Contains(got, r.Profile.Image) {
+	if strings.Contains(got, r.JITConfig) {
 		t.Fatalf("raw values leaked into spec:\n%s", got)
 	}
 	validateDTD(t, got)
 
 	env := parseEnv(t, r)
-	if jit, _ := reassemble(t, env); jit != r.JITConfig || env[EnvRunnerImage] != r.Profile.Image {
+	if jit, _ := reassemble(t, env); jit != r.JITConfig {
 		t.Errorf("env did not round-trip: %q", env)
 	}
 }
@@ -177,7 +179,6 @@ func TestRenderRejects(t *testing.T) {
 		"empty JIT config":     func(r *Runner) { r.JITConfig = "" },
 		"non-ASCII JIT config": func(r *Runner) { r.JITConfig = "abcé" },
 		"JIT config over cap":  func(r *Runner) { r.JITConfig = strings.Repeat("x", MaxJITConfigChunks*MaxEnvValueLen+1) },
-		"long image":           func(r *Runner) { r.Profile.Image = strings.Repeat("x", MaxEnvValueLen+1) },
 	} {
 		r := testRunner()
 		mutate(&r)

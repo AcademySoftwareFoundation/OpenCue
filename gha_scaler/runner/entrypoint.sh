@@ -13,36 +13,30 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
-# Runs one ephemeral GitHub Actions JIT runner as an OpenCue frame in rootless Podman, next to a
-# Docker-in-Docker daemon for the runner's jobs. Exits with the runner's exit code.
+# Runs one ephemeral GitHub Actions JIT runner as an OpenCue frame, from a per-frame copy of the
+# runner installed on the host. Container jobs use the host's Docker daemon, through a docker shim
+# that labels their containers for cleanup and caps them at the frame's reservation. Exits with
+# the runner's exit code.
 #
 # Environment, from the job cue-gha-scaler launches:
 #   GHA_JITCONFIG_COUNT, GHA_JITCONFIG_0..N-1   the JIT config, split into N chunks
-#   GHA_RUNNER_IMAGE                             runner image, based on actions/actions-runner
-# From RQD:
+# From Cuebot, through RQD:
+#   CUE_FRAME_ID  the frame's unique id, naming its dir and labeling its containers
 #   CUE_THREADS   cores reserved for the frame
 #   CUE_MEMORY    memory reserved for the frame, in KB
-# Optional:
-#   GHA_DIND_IMAGE     Docker-in-Docker image (default docker.io/library/docker:dind)
-#   GHA_DIND_TIMEOUT   seconds to wait for dockerd to come up (default 120)
-#   TMPDIR             where the frame's scratch dir is created (default /tmp)
+# Optional, from the host environment RQD passes to frames:
+#   GHA_RUNNER_DIST    the runner install (default /opt/actions-runner)
+#   GHA_RUNNER_ROOT    where frame dirs are created (default /home/ci-user/.gha/frames)
+#   GHA_STOP_TIMEOUT   seconds the runner gets to stop on SIGINT or SIGTERM (default 10)
 
 set -euo pipefail
 
-readonly DIND_IMAGE="${GHA_DIND_IMAGE:-docker.io/library/docker:dind}"
-readonly DIND_TIMEOUT="${GHA_DIND_TIMEOUT:-120}"
-# dockerd's socket, in a dir both containers mount, and the group it grants access to.
-readonly SOCK_DIR=/run/dind
-readonly SOCK_GID=2375
-# Where the runner image keeps its home; the work and externals dirs must have the same path in
-# both containers, since the runner passes them to dockerd as bind mounts for container jobs.
-readonly RUNNER_HOME=/home/runner
-
-# --cgroups=split keeps conmon and the container payload in sub-cgroups of the frame's cgroup,
-# so RQD accounts for them and its kill reaches them. Every other mode, and pods (whose infra
-# container is always created through systemd), puts containers under the user's systemd slice,
-# outside the frame.
-readonly CGROUPS=--cgroups=split
+readonly DIST="${GHA_RUNNER_DIST:-/opt/actions-runner}"
+readonly ROOT="${GHA_RUNNER_ROOT:-/home/ci-user/.gha/frames}"
+readonly STOP_TIMEOUT="${GHA_STOP_TIMEOUT:-10}"
+# Container and network labels, shared with gc.sh.
+readonly FRAME_LABEL=org.opencue.gha.frame
+readonly OWNER_LABEL=org.opencue.gha.owner
 
 log() { printf '%s cue-gha-runner: %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -62,149 +56,128 @@ read_jit_config() {
   unset GHA_JITCONFIG_COUNT
 }
 
-# Sets LIMITS to the podman flags that cap a container at the frame's reservation, for the
-# cgroup controllers delegated to the frame's cgroup. Each container gets the whole reservation.
-resource_limits() {
-  local controllers
-  controllers="$(cat "/sys/fs/cgroup${FRAME_CGROUP}/cgroup.controllers" 2>/dev/null || true)"
-  LIMITS=()
-  if [[ -n "${CUE_THREADS:-}" ]]; then
-    if [[ " ${controllers} " == *" cpu "* ]]; then
-      LIMITS+=(--cpus "${CUE_THREADS}")
-    else
-      log "warning: no cpu controller in cgroup ${FRAME_CGROUP}, not limiting cores"
-    fi
-  fi
-  if [[ -n "${CUE_MEMORY:-}" ]]; then
-    if [[ " ${controllers} " == *" memory "* ]]; then
-      LIMITS+=(--memory "${CUE_MEMORY}k")
-    else
-      log "warning: no memory controller in cgroup ${FRAME_CGROUP}, not limiting memory"
-    fi
-  fi
+# Prints "<pid>:<start time>" for this process. The start time (in clock ticks since boot) tells
+# a live owner from a later process that reused its pid.
+owner_id() {
+  local stat fields
+  stat="$(< "/proc/$$/stat")"
+  # The command name, in parentheses, may contain spaces; the start time is the 20th field after it.
+  read -ra fields <<< "${stat##*) }"
+  printf '%s:%s' "$$" "${fields[19]}"
 }
 
-# Logs the cgroup a container's processes landed in, warning when it is outside the frame's.
-check_cgroup() {
-  local container="$1" pid theirs
-  pid="$(podman container inspect --format '{{.State.Pid}}' "${container}")"
-  theirs="$(sed -n 's/^0:://p' "/proc/${pid}/cgroup" 2>/dev/null || true)"
-  if [[ "${theirs}" == "${FRAME_CGROUP}" || "${theirs}" == "${FRAME_CGROUP}"/* ]]; then
-    log "${container} runs in the frame cgroup: ${theirs}"
-  else
-    log "warning: ${container} runs outside the frame cgroup ${FRAME_CGROUP}: ${theirs:-unknown}"
+# Populates the frame dir from the runner install. The runner writes _work, _diag and a few
+# files next to its binaries, so each frame needs its own root. Hard links make that instant,
+# and the read-only install stays untouched: the runner replaces files rather than writing
+# through them.
+populate_frame_dir() {
+  if cp -al "${DIST}/." "${FRAME_DIR}/" 2>/dev/null; then
+    return
   fi
+  # Hard links need the install on the same filesystem and, with fs.protected_hardlinks, owned
+  # by the frame user.
+  log "warning: cannot hard link ${DIST} into ${ROOT}, copying it"
+  find "${FRAME_DIR}" -mindepth 1 ! -name .gha-owner -delete
+  cp -a "${DIST}/." "${FRAME_DIR}/"
 }
 
-wait_for_dockerd() {
-  local deadline=$((SECONDS + DIND_TIMEOUT))
-  until podman exec "${DIND}" docker --host "unix://${SOCK_DIR}/docker.sock" version >/dev/null 2>&1; do
-    if [[ "$(podman container inspect --format '{{.State.Running}}' "${DIND}" 2>/dev/null)" != true ]]; then
-      podman logs --tail 50 "${DIND}" >&2 || true
-      die "dockerd exited before becoming ready"
-    fi
-    if ((SECONDS >= deadline)); then
-      podman logs --tail 50 "${DIND}" >&2 || true
-      die "dockerd not ready after ${DIND_TIMEOUT}s"
-    fi
-    sleep 1
+# Writes the docker shim the runner finds first on PATH. For container create and run it adds
+# the frame's labels and resource limits; network create gets the labels. Anything else passes
+# through untouched.
+write_docker_shim() {
+  local real limits=()
+  real="$(command -v docker)" || die "docker not found on PATH"
+  [[ -n "${CUE_THREADS:-}" ]] && limits+=(--cpus "${CUE_THREADS}")
+  [[ -n "${CUE_MEMORY:-}" ]] && limits+=(--memory "${CUE_MEMORY}k")
+  mkdir "${FRAME_DIR}/.gha-bin"
+  {
+    echo '#!/bin/bash'
+    printf 'labels=(--label %q --label %q)\n' "${FRAME_LABEL}=${FRAME_ID}" "${OWNER_LABEL}=${OWNER}"
+    printf 'limits=(%s)\n' "${limits[*]@Q}"
+    printf 'real=%q\n' "${real}"
+    cat << 'EOF'
+case "$1 ${2:-}" in
+  "container create"* | "container run"*) exec "$real" "$1" "$2" "${labels[@]}" "${limits[@]}" "${@:3}" ;;
+  "network create"*) exec "$real" "$1" "$2" "${labels[@]}" "${@:3}" ;;
+esac
+case "$1" in
+  create | run) exec "$real" "$1" "${labels[@]}" "${limits[@]}" "${@:2}" ;;
+esac
+exec "$real" "$@"
+EOF
+  } > "${FRAME_DIR}/.gha-bin/docker"
+  chmod 0755 "${FRAME_DIR}/.gha-bin/docker"
+  PATH="${FRAME_DIR}/.gha-bin:${PATH}"
+}
+
+# Removes the frame's containers and networks, by label.
+remove_containers() {
+  local ids
+  ids="$(docker ps -aq --filter "label=${FRAME_LABEL}=${FRAME_ID}")" || return 0
+  # shellcheck disable=SC2086 # one id per word
+  [[ -z "${ids}" ]] || docker rm -f ${ids} > /dev/null || true
+  ids="$(docker network ls -q --filter "label=${FRAME_LABEL}=${FRAME_ID}")" || return 0
+  # shellcheck disable=SC2086
+  [[ -z "${ids}" ]] || docker network rm ${ids} > /dev/null || true
+}
+
+# Gives the runner STOP_TIMEOUT seconds to stop, then kills it.
+stop_runner() {
+  kill -0 "${RUNNER_PID}" 2> /dev/null || return 0
+  kill -TERM "${RUNNER_PID}" 2> /dev/null || true
+  local deadline=$((SECONDS + STOP_TIMEOUT))
+  while kill -0 "${RUNNER_PID}" 2> /dev/null && ((SECONDS < deadline)); do
+    sleep 0.2
   done
+  kill -KILL "${RUNNER_PID}" 2> /dev/null || true
 }
 
+# Containers belong to the host's dockerd, outside the frame's cgroup, so nothing else stops them
+# when the frame ends. This runs within RQD's kill grace period; gc.sh catches what a SIGKILL
+# leaves behind.
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
   log "cleaning up"
-  if [[ -n "${RUNNER:-}" ]]; then
-    podman rm --force --time 10 --ignore "${RUNNER}" "${DIND}" >/dev/null 2>&1 || true
-  fi
-  if [[ -n "${SCRATCH:-}" ]]; then
-    # Container-owned files belong to subordinate uids; only `podman unshare` can delete them.
-    podman unshare rm -rf "${SCRATCH}" 2>/dev/null || rm -rf "${SCRATCH}" || true
+  [[ -z "${RUNNER_PID:-}" ]] || stop_runner
+  [[ -z "${FRAME_ID:-}" ]] || remove_containers
+  if [[ -n "${FRAME_DIR:-}" ]]; then
+    rm -rf "${FRAME_DIR}" || log "warning: could not remove ${FRAME_DIR}; gc.sh will retry"
   fi
   exit "${rc}"
 }
 
-# Starts a reaper outside the frame's process group that removes the containers and the scratch
-# dir once this script is gone. RQDs that kill frames with SIGKILL to the process group skip the
-# trap, and conmon, outside the group, would keep the containers running. After a normal exit
-# the trap has already cleaned up, and the reaper finds no scratch dir and does nothing.
-start_reaper() {
-  # shellcheck disable=SC2016 # expanded by the reaper's shell
-  setsid bash -c '
-    while kill -0 "$1" 2>/dev/null; do sleep 1; done
-    [[ -e "$4" ]] || exit 0
-    podman rm --force --time 0 --ignore "$2" "$3"
-    podman unshare rm -rf "$4" || rm -rf "$4"
-  ' reaper "$$" "${RUNNER}" "${DIND}" "${SCRATCH}" </dev/null >/dev/null 2>&1 &
-}
-
 main() {
   read_jit_config
-  [[ -n "${GHA_RUNNER_IMAGE:-}" ]] || die "GHA_RUNNER_IMAGE is not set"
-  [[ "${DIND_TIMEOUT}" =~ ^[0-9]+$ ]] || die "GHA_DIND_TIMEOUT must be a number of seconds"
-
-  # The cgroup v2 path RQD started the frame in.
-  FRAME_CGROUP="$(sed -n 's/^0:://p' /proc/self/cgroup)"
+  [[ "${STOP_TIMEOUT}" =~ ^[0-9]+$ ]] || die "GHA_STOP_TIMEOUT must be a number of seconds"
+  [[ "${CUE_FRAME_ID:-}" =~ ^[A-Za-z0-9-]+$ ]] || die "CUE_FRAME_ID must be set to the frame id, got '${CUE_FRAME_ID:-}'"
+  [[ -x "${DIST}/run.sh" ]] || die "no runner install at ${DIST}"
+  readonly FRAME_ID="${CUE_FRAME_ID}"
+  OWNER="$(owner_id)"
 
   trap cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
-  SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/gha-runner.XXXXXXXX")"
-  local name
-  name="gha-runner-$(basename "${SCRATCH}" | cut -d. -f2 | tr '[:upper:]' '[:lower:]')"
-  DIND="${name}-dind"
-  RUNNER="${name}-runner"
-  # The scratch dir itself stays private to the frame user; what's inside is shared by the
-  # containers' users.
-  mkdir -m 0755 "${SCRATCH}/sock" "${SCRATCH}/externals"
-  mkdir -m 0777 "${SCRATCH}/work"
-  mkdir "${SCRATCH}/docker"
-  log "scratch dir ${SCRATCH}, containers ${name}-*"
-
-  resource_limits
-  start_reaper
-
-  # Container jobs mount the runner's externals (node, etc.) from dockerd's filesystem, so give
-  # dockerd a copy.
-  podman run --rm "${CGROUPS}" --user 0 --entrypoint cp \
-    -v "${SCRATCH}/externals:/mnt" \
-    "${GHA_RUNNER_IMAGE}" -a "${RUNNER_HOME}/externals/." /mnt/
-
-  # dockerd runs as root of the frame user's user namespace, i.e. as the frame user on the host,
-  # and --privileged grants nothing beyond that namespace. A rootless dockerd (dind-rootless)
-  # can't run here: it needs a nested user namespace with more ids than rootless Podman maps.
-  podman run -d "${CGROUPS}" "${LIMITS[@]}" --name "${DIND}" --privileged \
-    --env DOCKER_TLS_CERTDIR= \
-    -v "${SCRATCH}/sock:${SOCK_DIR}" \
-    -v "${SCRATCH}/docker:/var/lib/docker" \
-    -v "${SCRATCH}/work:${RUNNER_HOME}/_work" \
-    -v "${SCRATCH}/externals:${RUNNER_HOME}/externals" \
-    "${DIND_IMAGE}" dockerd --host "unix://${SOCK_DIR}/docker.sock" --group "${SOCK_GID}" >/dev/null
-  check_cgroup "${DIND}"
-  wait_for_dockerd
-  log "dockerd is ready"
+  mkdir -p "${ROOT}"
+  mkdir "${ROOT}/${FRAME_ID}"
+  FRAME_DIR="${ROOT}/${FRAME_ID}"
+  # gc.sh removes frame dirs whose owner is gone.
+  printf '%s\n' "${OWNER}" > "${FRAME_DIR}/.gha-owner"
+  populate_frame_dir
+  write_docker_shim
+  log "frame dir ${FRAME_DIR}, owner ${OWNER}"
 
   # The runner reads its JIT config from ACTIONS_RUNNER_INPUT_JITCONFIG and clears it before
-  # running jobs. `--env NAME` copies the value from podman's environment, so the config is
-  # never in a command line, on the host or in the container, and never written to disk by us.
-  # The runner shares dockerd's network namespace, so ports published by jobs are on localhost.
-  ACTIONS_RUNNER_INPUT_JITCONFIG="${JIT_CONFIG}" podman run --rm "${CGROUPS}" "${LIMITS[@]}" \
-    --name "${RUNNER}" \
-    --network "container:${DIND}" \
-    --group-add "${SOCK_GID}" \
-    --env ACTIONS_RUNNER_INPUT_JITCONFIG \
-    --env "DOCKER_HOST=unix://${SOCK_DIR}/docker.sock" \
-    -v "${SCRATCH}/sock:${SOCK_DIR}" \
-    -v "${SCRATCH}/work:${RUNNER_HOME}/_work" \
-    -v "${SCRATCH}/externals:${RUNNER_HOME}/externals" \
-    "${GHA_RUNNER_IMAGE}" "${RUNNER_HOME}/run.sh" &
-  local runner_pid=$! rc=0
+  # running jobs, so the config is never in a command line and never written to disk by us.
+  cd "${FRAME_DIR}"
+  ACTIONS_RUNNER_INPUT_JITCONFIG="${JIT_CONFIG}" ./run.sh &
+  RUNNER_PID=$!
   unset JIT_CONFIG
+  local rc=0
   # Bash runs traps only between commands; waiting on a background job lets INT and TERM
-  # interrupt the wait and tear the containers down.
-  wait "${runner_pid}" || rc=$?
+  # interrupt the wait.
+  wait "${RUNNER_PID}" || rc=$?
   log "runner exited with ${rc}"
   return "${rc}"
 }

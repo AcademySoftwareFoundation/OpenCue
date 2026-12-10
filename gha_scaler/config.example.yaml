@@ -6,38 +6,50 @@ github:
     clientID: Iv1.xxxxx
     installationID: 123456
     privateKeyFile: /run/secrets/gha-app.pem
-  runnerGroup: farm-ci
+  runnerGroup: farm-ci  # restricted to trusted repositories; decides who can overflow
   # caFile: /etc/pki/gha-ca.pem   # extra CAs for a GHES behind a private CA
 
 cuebot:
   hosts: [cuebot-1:8443, cuebot-2:8443]
   facility: local
   show: gha             # Cuebot show names need at least 3 characters
-  user: ci-runner
-  uid: 6100
+  user: ci-user         # runner user on the render nodes, in the docker group
+  uid: 18209
 
 # Applied to every profile that doesn't set the field itself.
 defaults:
-  image: registry.example.internal/ci/actions-runner:2.3xx
   entrypoint: /opt/gha-runner/entrypoint.sh
   tags: [gha]           # Cuebot host tags need at least 3 characters
-  timeout: 60m          # OpenCue layer timeouts are whole minutes
-  timeoutLLU: 20m
+  timeout: 120m         # OpenCue layer timeouts are whole minutes
+  timeoutLLU: 30m
   startupTimeout: 10m
-  idleTimeout: 5m
+  # Short, so a runner whose offer another runner took doesn't hold its frame for long.
+  idleTimeout: 2m
   maxSubmitPerTick: 10
+  # Only take jobs still queued after this long: the other runners couldn't.
+  overflowAfter: 2m
 
-# Each profile is a GitHub scale set; its name is the runs-on label.
+# Each profile is a GitHub scale set named after it. Its labels are its name plus `labels`;
+# a job goes to the profile with the fewest labels that has all the job's labels.
 profiles:
-  - name: opencue-linux-4c16g
-    cores: 4
-    memory: 16Gi        # Mi, Gi or Ti
-    maxRunners: 40
-  - name: opencue-linux-16c64g
+  - name: opencue-overflow
+    labels: [self-hosted]
+    cores: 8
+    memory: 32Gi        # Mi, Gi or Ti
+    maxRunners: 20
+  - name: opencue-overflow-highmem
+    labels: [self-hosted, highmem]
     cores: 16
-    memory: 64Gi
-    maxRunners: 8
-    timeout: 120m
+    memory: 64Gi        # at least sphub's 60 GB highmem threshold
+    maxRunners: 4
+    tags: [gha, ghahighmem]
+  - name: opencue-overflow-gpu
+    labels: [self-hosted, gpu]
+    cores: 8
+    memory: 32Gi
+    gpus: 2             # every GPU on the ghagpu nodes, so jobs keep --gpus all
+    maxRunners: 4
+    tags: [gha, ghagpu]
 
 server:
   listen: :9090         # /metrics, /healthz, /readyz
