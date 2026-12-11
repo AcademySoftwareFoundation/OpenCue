@@ -107,6 +107,10 @@ jobs:
     with:
       build-id: ${{ needs.plan.outputs.build-id }}
 
+  gha-scaler:
+    name: GHA scaler
+    uses: ./.github/workflows/gha-scaler.yml
+
   rust-binaries:
     name: Rust binaries
     needs: plan

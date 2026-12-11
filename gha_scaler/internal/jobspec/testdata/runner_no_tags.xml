@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<!DOCTYPE spec PUBLIC "SPI Cue  Specification Language" "http://localhost:8080/spcue/dtd/cjsl-1.15.dtd">
+<spec>
+  <facility>local</facility>
+  <show>gha</show>
+  <shot>opencue_linux_4c16g</shot>
+  <user>ci-runner</user>
+  <uid>6100</uid>
+  <job name="gha-opencue_linux_4c16g-ci-runner_opencue_linux_4c16g_01jf0000000000000000000000">
+    <priority>1</priority>
+    <maxretries>0</maxretries>
+    <autoeat>false</autoeat>
+    <env>
+      <key name="GHA_JITCONFIG_COUNT">1</key>
+      <key name="GHA_JITCONFIG_0">eyJydW5uZXIiOiJ4In0=</key>
+    </env>
+    <layers>
+      <layer name="runner" type="Render">
+        <cmd>/opt/gha-runner/entrypoint.sh</cmd>
+        <range>1</range>
+        <chunk>1</chunk>
+        <cores>4.0</cores>
+        <threadable>false</threadable>
+        <memory>1536m</memory>
+        <timeout>60</timeout>
+        <timeout_llu>20</timeout_llu>
+      </layer>
+    </layers>
+  </job>
+</spec>
