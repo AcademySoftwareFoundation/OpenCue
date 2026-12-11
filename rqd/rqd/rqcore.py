@@ -355,7 +355,7 @@ class RqCore(object):
                 traceback.extract_tb(sys.exc_info()[2]))
         # pylint: enable=no-member
 
-    def shutdown(self):
+    def shutdown(self, wait=True):
         """Shuts down all rqd systems"""
         self.nimbyOff()
         if self.onIntervalThread is not None:
@@ -367,17 +367,28 @@ class RqCore(object):
             self.machine.reboot()
         else:
             log.warning("Shutting down RQD by request. pid(%s)", os.getpid())
-        self.network.stopGrpc()
-        # Using sys.exit would raise SystemExit, giving exception handlers a chance
-        # to block this
-        # pylint: disable=protected-access
-        os._exit(0)
+        if wait:
+            self.network.stopGrpc()
+            # Using sys.exit would raise SystemExit, giving exception handlers a chance
+            # to block this
+            # pylint: disable=protected-access
+            os._exit(0)
+        else:
+            stop_thread = self.network.stopGrpc(wait=False)
+
+            def _exit_after_stop():
+                if stop_thread is not None:
+                    stop_thread.join()
+                # pylint: disable=protected-access
+                os._exit(0)
+
+            threading.Thread(target=_exit_after_stop, daemon=True).start()
 
     def handleExit(self, signalnum, flag):
-        """Shutdown threads and exit RQD."""
+        """Start shutdown outside the signal handler."""
         del signalnum
         del flag
-        self.shutdown()
+        threading.Thread(target=self.shutdown, daemon=False).start()
 
     def launchFrame(self, runFrame):
         """This will setup for the launch the frame specified in the arguments.
@@ -473,7 +484,7 @@ class RqCore(object):
         """Replies with hostReport"""
         return self.machine.getHostReport()
 
-    def shutdownRqdNow(self):
+    def shutdownRqdNow(self, wait=True):
         """Kill all running frames and shutdown RQD"""
         self.machine.state = opencue_proto.host_pb2.DOWN
         # When running on docker, stopping RQD will trigger the creation of a new container,
@@ -481,7 +492,10 @@ class RqCore(object):
         # Thus, shutdown doesn't require locking and killing frames when running on docker.
         if self.docker_agent is not None:
             self.__reboot = False
-            self.shutdown()
+            if wait:
+                self.shutdown()
+            else:
+                self.shutdown(wait=False)
         else:
             try:
                 self.lockAll()
@@ -490,7 +504,10 @@ class RqCore(object):
             except Exception:
                 log.exception("Failed to kill frames, stopping service anyways")
             if not self.__cache:
-                self.shutdown()
+                if wait:
+                    self.shutdown()
+                else:
+                    self.shutdown(wait=False)
 
     def shutdownRqdIdle(self):
         """When machine is idle, shutdown RQD"""
@@ -499,7 +516,7 @@ class RqCore(object):
         self.__whenIdle = True
         self.sendStatusReport()
         if not self.__cache:
-            self.shutdownRqdNow()
+            self.shutdownRqdNow(wait=False)
 
     def rebootNow(self):
         """Kill all running frames and reboot machine.
@@ -511,7 +528,7 @@ class RqCore(object):
             log.warning(err)
             raise rqd.rqexceptions.RqdException(err)
         self.__reboot = True
-        self.shutdownRqdNow()
+        self.shutdownRqdNow(wait=False)
 
     def rebootIdle(self):
         """When machine is idle, reboot it"""
@@ -521,7 +538,7 @@ class RqCore(object):
         self.__reboot = True
         self.sendStatusReport()
         if not self.__cache and not self.machine.isUserLoggedIn():
-            self.shutdownRqdNow()
+            self.shutdownRqdNow(wait=False)
 
     def shouldStartNimby(self):
         """Decide if the nimby logic should be turned on"""
