@@ -151,8 +151,18 @@ func drifted(got, want *scaleset.RunnerScaleSet) bool {
 		!sameLabels(got.Labels, want.Labels)
 }
 
+// sameLabels reports whether got and want have the same label names. GitHub
+// matches labels case-insensitively and doesn't keep their order.
 func sameLabels(got, want []scaleset.Label) bool {
-	return slices.EqualFunc(got, want, func(a, b scaleset.Label) bool { return a.Name == b.Name })
+	norm := func(labels []scaleset.Label) []string {
+		names := labelNames(labels)
+		for i, n := range names {
+			names[i] = strings.ToLower(n)
+		}
+		slices.Sort(names)
+		return names
+	}
+	return slices.Equal(norm(got), norm(want))
 }
 
 func labelNames(labels []scaleset.Label) []string {

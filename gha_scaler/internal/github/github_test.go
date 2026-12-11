@@ -467,6 +467,12 @@ func TestEnsureScaleSet(t *testing.T) {
 			Labels:        []scaleset.Label{{Name: profile, Type: "System"}},
 			RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
 		}},
+		// GitHub returns labels in its own order and case.
+		{name: "reordered labels", existing: &scaleset.RunnerScaleSet{
+			ID: 5, Name: profile, RunnerGroupID: groupID,
+			Labels:        []scaleset.Label{{Name: "Self-Hosted", Type: "System"}, {Name: profile, Type: "System"}},
+			RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
+		}},
 		{name: "drifted labels", wantUpdt: true, existing: &scaleset.RunnerScaleSet{
 			ID: 5, Name: profile, RunnerGroupID: groupID,
 			Labels:        []scaleset.Label{{Name: profile, Type: "System"}, {Name: "gpu", Type: "User"}},
