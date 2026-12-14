@@ -30,6 +30,7 @@ import org.springframework.dao.EmptyResultDataAccessException;
 
 import com.imageworks.spcue.BuildableJob;
 import com.imageworks.spcue.CommentDetail;
+import com.imageworks.spcue.EntityCreationError;
 import com.imageworks.spcue.JobDetail;
 import com.imageworks.spcue.JobInterface;
 import com.imageworks.spcue.LocalHostAssignment;
@@ -292,6 +293,8 @@ public class ManageJob extends JobInterfaceGrpc.JobInterfaceImplBase {
             responseObserver.onNext(JobLaunchSpecAndWaitResponse.newBuilder()
                     .setJobs(jobSeqBuilder.build()).build());
             responseObserver.onCompleted();
+        } catch (EntityCreationError e) {
+            rejectLaunch(e, responseObserver);
         } catch (Exception e) {
             logger.error("Failed to launch and add job.", e);
             responseObserver.onError(Status.INTERNAL
@@ -312,12 +315,24 @@ public class ManageJob extends JobInterfaceGrpc.JobInterfaceImplBase {
             jobLauncher.queueAndLaunch(spec);
             responseObserver.onNext(JobLaunchSpecResponse.newBuilder().addAllNames(result).build());
             responseObserver.onCompleted();
+        } catch (EntityCreationError e) {
+            rejectLaunch(e, responseObserver);
         } catch (Exception e) {
             logger.error("Failed to add job to launch queue.", e);
             responseObserver.onError(Status.INTERNAL
                     .withDescription("Failed to add job to launch queue: " + e.getMessage())
                     .withCause(e).asRuntimeException());
         }
+    }
+
+    /**
+     * Rejects a launch the spec itself made invalid (e.g. a job with the same name already pending
+     * or an inactive show). These are client errors, so they're logged at info rather than error.
+     */
+    private void rejectLaunch(EntityCreationError e, StreamObserver<?> responseObserver) {
+        logger.info("Rejected job launch: " + e.getMessage());
+        responseObserver.onError(Status.ALREADY_EXISTS.withDescription(e.getMessage())
+                .withCause(e).asRuntimeException());
     }
 
     @Override

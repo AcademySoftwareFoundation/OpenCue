@@ -23,8 +23,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
 
-import io.sentry.Sentry;
-
 import com.imageworks.spcue.FrameDetail;
 import com.imageworks.spcue.FrameInterface;
 import com.imageworks.spcue.LightweightDependency;
@@ -215,12 +213,8 @@ public class MaintenanceManagerSupport {
                 // release (leaving the proc intact) to avoid double-booking a flapping host.
                 if (dispatchSupport.lostProc(proc, "Removed by maintenance, orphaned",
                         Dispatcher.EXIT_STATUS_FRAME_ORPHAN)) {
-                    Sentry.withScope(scope -> {
-                        scope.setExtra("frame_id", proc.getFrameId());
-                        scope.setExtra("host_id", proc.getHostId());
-                        scope.setExtra("name", proc.getName());
-                        Sentry.captureMessage("Manager cleaning orphan procs");
-                    });
+                    logger.info("cleaned orphaned proc " + proc.getProcId() + " on "
+                            + proc.getName() + ", frame " + proc.getFrameId());
                 }
             } catch (Exception e) {
                 logger.info("failed to clear orphaned proc: " + proc.getName() + " " + e);
@@ -467,21 +461,15 @@ public class MaintenanceManagerSupport {
 
     private void clearDownProcs() {
         List<VirtualProc> procs = procDao.findVirtualProcs(HardwareState.DOWN);
-        logger.warn("found " + procs.size() + " that are down.");
+        if (!procs.isEmpty()) {
+            logger.info("found " + procs.size() + " procs on down hosts.");
+        }
         for (VirtualProc proc : procs) {
             try {
                 dispatchSupport.lostProc(proc, proc.getName() + " was marked as down.",
                         Dispatcher.EXIT_STATUS_DOWN_HOST);
-                FrameInterface f = frameDao.getFrame(proc.frameId);
-                FrameDetail frameDetail = frameDao.getFrameDetail(f);
-                Sentry.configureScope(scope -> {
-                    scope.setExtra("host", proc.getName());
-                    scope.setExtra("procId", proc.getProcId());
-                    scope.setExtra("frame Name", frameDetail.getName());
-                    scope.setExtra("frame Exit Status", String.valueOf(frameDetail.exitStatus));
-                    scope.setExtra("Frame Job ID", frameDetail.getJobId());
-                    Sentry.captureMessage("MaintenanceManager proc removed due to host offline");
-                });
+                logger.info("removed proc " + proc.getProcId() + " on down host "
+                        + proc.getName() + ", frame " + proc.getFrameId());
             } catch (Exception e) {
                 logger.info("failed to down  proc: " + proc.getName() + " " + e);
             }
