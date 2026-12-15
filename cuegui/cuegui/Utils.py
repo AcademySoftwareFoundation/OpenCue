@@ -805,7 +805,12 @@ def getOutputFromFrame(layer, frame):
         outputs = layer.getOutputPaths()
         if not outputs:
             return []
-        seq = FileSequence.FileSequence(__findMainOutputPath(outputs))
+        mainOutput = __findMainOutputPath(outputs)
+        try:
+            seq = FileSequence.FileSequence(mainOutput)
+        except ValueError:
+            # Not a frame sequence (e.g. a single .abc cache), so every frame shares the file
+            return [mainOutput]
         return seq.getFileList(frameSet=FileSequence.FrameSet(str(frame.number())))
     except IndexError:
         return []
