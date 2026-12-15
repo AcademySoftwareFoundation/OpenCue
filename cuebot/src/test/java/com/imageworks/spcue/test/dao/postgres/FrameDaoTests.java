@@ -626,6 +626,25 @@ public class FrameDaoTests extends AbstractTransactionalJUnit4SpringContextTests
     @Test
     @Transactional
     @Rollback(true)
+    public void schedulableHostsCountRunningFramesNotPhysicalCpus() {
+        DispatchHost host = createHost();
+        jdbcTemplate.update("UPDATE host SET int_procs = 2 WHERE pk_host = ?", host.id);
+        assertEquals("an idle two-socket host runs nothing", 0, runningProcs(host));
+
+        JobDetail job = launchJob();
+        FrameDetail frame = frameDao.findFrameDetail(job, "0001-pass_1_preprocess");
+        procDao.insertVirtualProc(buildProc(host, job, frame));
+        assertEquals(1, runningProcs(host));
+    }
+
+    private int runningProcs(DispatchHost host) {
+        return maestroDao.getSchedulableHosts().stream().filter(h -> h.hostId.equals(host.id))
+                .findFirst().orElseThrow(AssertionError::new).runningProcs;
+    }
+
+    @Test
+    @Transactional
+    @Rollback(true)
     public void testUpdateFrameFixed() {
 
         DispatchHost host = createHost();

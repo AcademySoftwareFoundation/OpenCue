@@ -36,9 +36,17 @@ use sysinfo::{MemoryRefreshKind, RefreshKind};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::{config::MachineConfig, system::reservation::ProcessorStructure};
+use crate::{
+    config::MachineConfig,
+    system::{
+        cgroup::{self, FrameCgroup},
+        reservation::ProcessorStructure,
+    },
+};
 
-use super::manager::{MachineGpuStats, MachineStat, ProcessStats, SystemManager};
+use super::manager::{
+    FrameLaunch, Lineage, MachineGpuStats, MachineStat, ProcessStats, SystemManager,
+};
 
 pub struct LinuxSystem {
     config: MachineConfig,
@@ -52,6 +60,22 @@ pub struct LinuxSystem {
     session_processes: RwLock<HashMap<u32, Vec<u32>>>,
     monitored_sessions: DashSet<u32>,
     cached_processes: DashMap<u32, ProcessData>,
+    /// Stands in for the frame cgroups set up by `cgroup::init`.
+    #[cfg(test)]
+    test_frame_cgroups: Option<cgroup::FrameCgroups>,
+}
+
+/// Where the processes of a frame are found.
+enum Membership {
+    /// The session led by the frame's wrapper process, the session id being its pid.
+    Session(u32),
+    /// The frame's cgroup.
+    Cgroup(FrameCgroup),
+    /// The cgroup of a contained frame is gone, and with it every process of the frame.
+    Gone,
+    /// The cgroup of a contained frame couldn't be looked up, so whether the frame still has
+    /// processes is unknown.
+    Unknown(miette::Report),
 }
 
 #[derive(Debug)]
@@ -127,6 +151,46 @@ struct SessionData {
     run_time: u64,
     /// Stats for all the processes on this session (leader procs only, tasks are excluded)
     lineage_stats: Vec<ProcStats>,
+}
+
+impl SessionData {
+    fn new() -> Self {
+        Self {
+            rss: 0,
+            pss: 0,
+            virtual_memory: 0,
+            gpu_memory: 0,
+            start_time: u64::MAX,
+            run_time: 0,
+            lineage_stats: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, pid: u32, proc: &ProcessData) {
+        let start_time_str =
+            DateTime::<Local>::from(UNIX_EPOCH + Duration::from_secs(proc.start_time))
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
+        self.lineage_stats.push(ProcStats {
+            stat: Some(Stat {
+                rss: proc.rss as i64,
+                pss: proc.pss as i64,
+                vsize: proc.virtual_memory as i64,
+                state: proc.state.clone(),
+                name: proc.name.clone(),
+                pid: pid.to_string(),
+            }),
+            statm: None,
+            status: None,
+            cmdline: proc.cmd.clone(),
+            start_time: start_time_str,
+        });
+        self.rss += proc.rss;
+        self.pss += proc.pss;
+        self.virtual_memory += proc.virtual_memory;
+        self.start_time = self.start_time.min(proc.start_time);
+        self.run_time = self.run_time.max(proc.run_time);
+    }
 }
 
 impl LinuxSystem {
@@ -221,6 +285,8 @@ impl LinuxSystem {
             session_processes: RwLock::new(HashMap::new()),
             monitored_sessions: DashSet::new(),
             cached_processes: DashMap::new(),
+            #[cfg(test)]
+            test_frame_cgroups: None,
         })
     }
 
@@ -544,6 +610,13 @@ impl LinuxSystem {
     }
 
     fn refresh_procs_cache(&self) -> Result<()> {
+        // Frames contained in cgroups read their processes straight from /proc, so the walk is
+        // only needed while a frame is tracked by session.
+        if self.monitored_sessions.is_empty() {
+            self.write_session_processes().clear();
+            return Ok(());
+        }
+
         let proc_dir = std::fs::read_dir("/proc")
             .into_diagnostic()
             .wrap_err("Failed to read /proc")?;
@@ -623,9 +696,10 @@ impl LinuxSystem {
             }
         }
 
-        // Forget processes that are gone. A stale entry for a session leader that has exited
-        // would make its session look alive with no processes in it. A live process whose
-        // read failed keeps its last entry.
+        // Stop monitoring sessions with no live process left
+        self.monitored_sessions
+            .retain(|session_id| session_processes.contains_key(session_id));
+        // Forget processes that are gone. A live process whose read failed keeps its last entry.
         self.cached_processes
             .retain(|pid, _| live_pids.contains(pid));
         *self.write_session_processes() = session_processes;
@@ -813,90 +887,97 @@ impl LinuxSystem {
     }
 
     fn calculate_proc_session_data(&self, session_id: &u32) -> Option<SessionData> {
-        let mut children = Vec::new();
         self.monitored_sessions.insert(*session_id);
 
-        let _session_leader = self
-            .cached_processes
-            .get(session_id)
-            .and_then(|proc| match proc.is_dead() {
-                true => None,
-                false => Some(proc),
-            })?;
-
-        // If session owner is still alive, iterate over the session and calculate memory
+        // Liveness comes from the latest refresh: it only lists live group leaders, and the
+        // session leader's pid is the session id.
         let session_processes = self.read_session_processes();
-        let (rss, pss, virtual_memory, gpu_memory, start_time, run_time) =
-            match session_processes.get(session_id) {
-                Some(lineage) => {
-                    // Process session data
-                    lineage
-                        .iter()
-                        .filter_map(|pid| {
-                            match self.cached_processes.get(pid) {
-                                Some(proc) if !proc.is_dead() => {
-                                    // Confirm this is a proc and not a thread
-                                    let start_time_str = DateTime::<Local>::from(
-                                        UNIX_EPOCH + Duration::from_secs(proc.start_time),
-                                    )
-                                    .format("%Y-%m-%d %H:%M:%S")
-                                    .to_string();
-                                    let proc_rss = proc.rss;
-                                    let proc_pss = proc.pss;
-                                    let proc_vmemory = proc.virtual_memory;
-                                    let cmdline = proc.cmd.clone();
+        let lineage = session_processes
+            .get(session_id)
+            .filter(|lineage| lineage.contains(session_id))?;
 
-                                    // Check for potential duplicates
-                                    children.push(ProcStats {
-                                        stat: Some(Stat {
-                                            rss: proc_rss as i64,
-                                            pss: proc_pss as i64,
-                                            vsize: proc_vmemory as i64,
-                                            state: proc.state.clone(),
-                                            name: proc.name.clone(),
-                                            pid: pid.to_string(),
-                                        }),
-                                        statm: None,
-                                        status: None,
-                                        cmdline,
-                                        start_time: start_time_str,
-                                    });
-                                    Some((
-                                        proc_rss,
-                                        proc_pss,
-                                        proc_vmemory,
-                                        0,
-                                        proc.start_time,
-                                        proc.run_time,
-                                    ))
-                                }
-                                _ => None,
-                            }
-                        })
-                        .reduce(|a, b| {
-                            (
-                                a.0 + b.0,
-                                a.1 + b.1,
-                                a.2 + b.2,
-                                a.3 + b.3,
-                                std::cmp::min(a.4, b.4),
-                                std::cmp::max(a.5, b.5),
-                            )
-                        })
-                        .unwrap_or((0, 0, 0, 0, u64::MAX, 0))
+        let mut session_data = SessionData::new();
+        for pid in lineage {
+            if let Some(proc) = self.cached_processes.get(pid) {
+                if !proc.is_dead() {
+                    session_data.add(*pid, &proc);
                 }
-                None => (0, 0, 0, 0, u64::MAX, 0),
-            };
-        Some(SessionData {
-            rss,
-            pss,
-            virtual_memory,
-            gpu_memory,
-            start_time,
-            run_time,
-            lineage_stats: children,
-        })
+            }
+        }
+        Some(session_data)
     }
+
+    /// Aggregates the processes in a frame's cgroup, read straight from /proc. Like the session
+    /// path, returns `None` once the frame's wrapper process `leader` is gone.
+    ///
+    /// Fails when the cgroup can't be listed or the wrapper can't be read while still alive, as
+    /// either leaves the frame's state unknown. Other members that can't be read are left out of
+    /// the sample.
+    fn calculate_cgroup_data(
+        &self,
+        leader: u32,
+        cgroup: &FrameCgroup,
+    ) -> Result<Option<SessionData>> {
+        let mut procs = Vec::new();
+        for pid in cgroup.pids()? {
+            match self.read_proc_data(pid) {
+                Ok(proc) => procs.push((pid, proc)),
+                Err(_) if !is_alive(pid) => {}
+                Err(err) if pid == leader => {
+                    return Err(err.wrap_err(format!("Failed to read frame wrapper {pid}")))
+                }
+                Err(err) => debug!("Skipping frame cgroup member {pid}. {err}"),
+            }
+        }
+        procs.retain(|(_, proc)| !proc.is_dead());
+        if !procs.iter().any(|(pid, _)| *pid == leader) {
+            return Ok(None);
+        }
+
+        let mut data = SessionData::new();
+        for (pid, proc) in &procs {
+            data.add(*pid, proc);
+        }
+        Ok(Some(data))
+    }
+
+    /// Contained frame launches are only ever tracked through their cgroup, so a missing cgroup
+    /// means the launch is gone, and a failed lookup leaves it unknown; it never falls back to a
+    /// session whose id may have been reused.
+    /// Every other launch (cgroups disabled or unavailable, cgroup setup failed, or recovered
+    /// from outside a frame cgroup) is tracked by its session.
+    fn membership(&self, launch: FrameLaunch, pid: u32) -> Membership {
+        if !launch.contained {
+            return Membership::Session(pid);
+        }
+        let Some(frame_cgroups) = self.frame_cgroups() else {
+            return Membership::Gone;
+        };
+        match frame_cgroups.open(&launch.id) {
+            Ok(Some(cgroup)) => Membership::Cgroup(cgroup),
+            Ok(None) => Membership::Gone,
+            Err(err) => Membership::Unknown(err),
+        }
+    }
+}
+
+impl LinuxSystem {
+    /// The frame cgroups set up by `cgroup::init`. Read on every call, as launches do, so both
+    /// always agree on whether frames are contained.
+    fn frame_cgroups(&self) -> Option<&cgroup::FrameCgroups> {
+        #[cfg(test)]
+        return self.test_frame_cgroups.as_ref();
+        #[cfg(not(test))]
+        cgroup::frame_cgroups()
+    }
+}
+
+/// Whether `pid` still exists, as a zombie included.
+fn is_alive(pid: u32) -> bool {
+    !matches!(
+        kill(nix::unistd::Pid::from_raw(pid as i32), None),
+        Err(nix::errno::Errno::ESRCH)
+    )
 }
 
 impl SystemManager for LinuxSystem {
@@ -976,7 +1057,12 @@ impl SystemManager for LinuxSystem {
         }
     }
 
-    fn collect_proc_stats(&self, pid: u32, log_path: String) -> Result<Option<ProcessStats>> {
+    fn collect_proc_stats(
+        &self,
+        launch: FrameLaunch,
+        pid: u32,
+        log_path: String,
+    ) -> Result<Option<ProcessStats>> {
         // Latest log modified time in epoch seconds. Defaults to zero if the metadata is not
         // accessible.
         let log_mtime = std::fs::metadata(Path::new(&log_path))
@@ -989,7 +1075,19 @@ impl SystemManager for LinuxSystem {
             .unwrap_or_default()
             .as_secs();
 
-        Ok(self.calculate_proc_session_data(&pid).map(|session_data| {
+        let frame_data = match self.membership(launch, pid) {
+            Membership::Session(session_id) => self.calculate_proc_session_data(&session_id),
+            Membership::Cgroup(cgroup) => self.calculate_cgroup_data(pid, &cgroup)?,
+            Membership::Gone => None,
+            // Not `None`: that would have the frame taken for finished
+            Membership::Unknown(err) => {
+                return Err(miette!(
+                    "Failed to find the processes of frame launch {}. {err}",
+                    launch.id
+                ))
+            }
+        };
+        Ok(frame_data.map(|session_data| {
             debug!(
                 "Collect frame stats fo {}. rss: {}kb virtual: {}kb gpu: {}kb",
                 pid, session_data.rss, session_data.virtual_memory, session_data.gpu_memory
@@ -1020,20 +1118,31 @@ impl SystemManager for LinuxSystem {
         };
     }
 
-    fn kill_session(&self, session_pid: u32) -> Result<()> {
-        killpg(
-            nix::unistd::Pid::from_raw(session_pid as i32),
-            Signal::SIGTERM,
-        )
-        .map_err(|err| miette!("Failed to kill {session_pid}. {err}"))
+    fn kill_session(&self, launch: FrameLaunch, session_pid: u32) -> Result<()> {
+        match self.membership(launch, session_pid) {
+            Membership::Session(session_id) => killpg(
+                nix::unistd::Pid::from_raw(session_id as i32),
+                Signal::SIGTERM,
+            )
+            .map_err(|err| miette!("Failed to kill {session_id}. {err}")),
+            // Signal every member so the wrapper's traps run as they do for a session kill
+            Membership::Cgroup(cgroup) => cgroup.signal(Signal::SIGTERM).map(|_| ()),
+            Membership::Gone => Ok(()),
+            Membership::Unknown(err) => Err(err),
+        }
     }
 
-    fn force_kill_session(&self, session_pid: u32) -> Result<()> {
-        killpg(
-            nix::unistd::Pid::from_raw(session_pid as i32),
-            Signal::SIGKILL,
-        )
-        .map_err(|err| miette!("Failed to kill {session_pid}. {err}"))
+    fn force_kill_session(&self, launch: FrameLaunch, session_pid: u32) -> Result<()> {
+        match self.membership(launch, session_pid) {
+            Membership::Session(session_id) => killpg(
+                nix::unistd::Pid::from_raw(session_id as i32),
+                Signal::SIGKILL,
+            )
+            .map_err(|err| miette!("Failed to kill {session_id}. {err}")),
+            Membership::Cgroup(cgroup) => cgroup.kill(),
+            Membership::Gone => Ok(()),
+            Membership::Unknown(err) => Err(err),
+        }
     }
 
     fn force_kill(&self, pids: &[u32]) -> Result<()> {
@@ -1048,8 +1157,33 @@ impl SystemManager for LinuxSystem {
         last_err.map_err(|err| miette!("Failed to force kill pids {:?}. Errno={err}", failed_pids))
     }
 
-    fn get_proc_lineage(&self, pid: u32) -> Option<Vec<u32>> {
-        self.read_session_processes().get(&pid).cloned()
+    fn get_proc_lineage(&self, launch: FrameLaunch, pid: u32) -> Lineage {
+        match self.membership(launch, pid) {
+            Membership::Session(session_id) => self
+                .read_session_processes()
+                .get(&session_id)
+                .cloned()
+                .into(),
+            Membership::Cgroup(cgroup) => match cgroup.pids() {
+                Ok(pids) if pids.is_empty() => Lineage::Gone,
+                Ok(pids) => Lineage::Active(pids),
+                Err(err) => {
+                    warn!(
+                        "Failed to list the processes of frame launch {}. {err}",
+                        launch.id
+                    );
+                    Lineage::Unknown
+                }
+            },
+            Membership::Gone => Lineage::Gone,
+            Membership::Unknown(err) => {
+                warn!(
+                    "Failed to find the processes of frame launch {}. {err}",
+                    launch.id
+                );
+                Lineage::Unknown
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1357,19 +1491,22 @@ mod tests {
             LinuxSystem::init(&config, processor_info_data).expect("Failed to init system");
 
         // This should not panic or fail
-        use crate::system::manager::SystemManager;
+        use crate::system::manager::{FrameLaunch, SystemManager};
         system.refresh_procs();
 
-        // Verify the cache is accessible after refresh
-        let lineage = system.get_proc_lineage(1);
-        // May or may not have lineage for PID 1, but shouldn't panic
-        assert!(lineage.is_some() || lineage.is_none());
+        // Verify the cache is accessible after refresh. May or may not have lineage for PID 1,
+        // but shouldn't panic
+        let launch = FrameLaunch {
+            id: uuid::Uuid::nil(),
+            contained: false,
+        };
+        let _ = system.get_proc_lineage(launch, 1);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn test_unreadable_live_session_leader_stays_cached() {
-        use crate::system::manager::SystemManager;
+        use crate::system::manager::{FrameLaunch, SystemManager};
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::process::CommandExt;
 
@@ -1387,7 +1524,13 @@ mod tests {
                 .expect("Failed to spawn sh")
         };
         let session = child.id();
-        system.collect_proc_stats(session, String::new()).unwrap();
+        let launch = FrameLaunch {
+            id: uuid::Uuid::nil(),
+            contained: false,
+        };
+        system
+            .collect_proc_stats(launch, session, String::new())
+            .unwrap();
         system.cached_processes.insert(
             session,
             super::ProcessData {
@@ -1414,7 +1557,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_proc_stats_stop_once_session_exits() {
-        use crate::system::manager::SystemManager;
+        use crate::system::manager::{FrameLaunch, SystemManager};
         use std::os::unix::process::CommandExt;
 
         let system = setup_test_system(1, 1, 1);
@@ -1429,9 +1572,13 @@ mod tests {
                 .expect("Failed to spawn sleep")
         };
         let session = child.id();
+        let launch = FrameLaunch {
+            id: uuid::Uuid::nil(),
+            contained: false,
+        };
         let stats = || {
             system
-                .collect_proc_stats(session, String::new())
+                .collect_proc_stats(launch, session, String::new())
                 .expect("collect_proc_stats should not fail")
         };
 
@@ -1651,6 +1798,339 @@ mod tests {
         assert!(run_time_2 - run_time_1 <= 1); // Should differ by at most 1 second
     }
 
+    mod frame_membership {
+        use std::{
+            fs,
+            os::unix::process::{CommandExt, ExitStatusExt},
+            process::{Child, Command},
+        };
+
+        use tempfile::TempDir;
+        use uuid::Uuid;
+
+        use super::setup_test_system;
+        use crate::system::{
+            cgroup::FrameCgroups,
+            linux::{LinuxSystem, Membership, ProcessData},
+            manager::{FrameLaunch, Lineage, SystemManager},
+        };
+
+        /// A system whose frame cgroups live in a fake cgroupfs, plus the fake cgroup of
+        /// `launch_id` listing `pids` as members.
+        fn contained_frame(launch_id: &Uuid, pids: &[u32]) -> (TempDir, LinuxSystem) {
+            let frames = TempDir::new().unwrap();
+            let cgroup = frames.path().join(launch_id.to_string());
+            fs::create_dir(&cgroup).unwrap();
+            let procs: String = pids.iter().map(|pid| format!("{pid}\n")).collect();
+            fs::write(cgroup.join("cgroup.procs"), procs).unwrap();
+            fs::write(cgroup.join("cgroup.kill"), "").unwrap();
+
+            let mut system = setup_test_system(4, 2, 1);
+            system.test_frame_cgroups = Some(FrameCgroups::at(frames.path()));
+            (frames, system)
+        }
+
+        fn contained(id: Uuid) -> FrameLaunch {
+            FrameLaunch {
+                id,
+                contained: true,
+            }
+        }
+
+        fn uncontained(id: Uuid) -> FrameLaunch {
+            FrameLaunch {
+                id,
+                contained: false,
+            }
+        }
+
+        fn sleeper() -> Child {
+            Command::new("sleep").arg("30").spawn().unwrap()
+        }
+
+        #[test]
+        fn uncontained_launches_use_their_session() {
+            let launch_id = Uuid::new_v4();
+            // Even with a cgroup named after the launch
+            let (_frames, system) = contained_frame(&launch_id, &[7]);
+
+            assert!(matches!(
+                system.membership(uncontained(launch_id), 42),
+                Membership::Session(42)
+            ));
+            // Frame cgroups disabled or unavailable
+            assert!(matches!(
+                setup_test_system(4, 2, 1).membership(uncontained(launch_id), 42),
+                Membership::Session(42)
+            ));
+        }
+
+        #[test]
+        fn contained_launches_use_their_cgroup() {
+            let launch_id = Uuid::new_v4();
+            let (_frames, system) = contained_frame(&launch_id, &[7, 8]);
+
+            assert!(matches!(
+                system.membership(contained(launch_id), 42),
+                Membership::Cgroup(_)
+            ));
+            assert_eq!(
+                system.get_proc_lineage(contained(launch_id), 42),
+                Lineage::Active(vec![7, 8])
+            );
+        }
+
+        #[test]
+        fn empty_cgroup_has_no_lineage() {
+            let launch_id = Uuid::new_v4();
+            let (_frames, system) = contained_frame(&launch_id, &[]);
+
+            assert_eq!(
+                system.get_proc_lineage(contained(launch_id), 42),
+                Lineage::Gone
+            );
+        }
+
+        #[test]
+        fn unreadable_cgroup_has_unknown_lineage() {
+            let launch_id = Uuid::new_v4();
+            let (frames, system) = contained_frame(&launch_id, &[7]);
+            let procs = frames
+                .path()
+                .join(launch_id.to_string())
+                .join("cgroup.procs");
+            fs::remove_file(&procs).unwrap();
+            fs::create_dir(&procs).unwrap();
+
+            assert_eq!(
+                system.get_proc_lineage(contained(launch_id), 42),
+                Lineage::Unknown
+            );
+        }
+
+        #[test]
+        fn unreadable_cgroup_fails_stats_collection() {
+            let launch_id = Uuid::new_v4();
+            let (frames, system) = contained_frame(&launch_id, &[7]);
+            let procs = frames
+                .path()
+                .join(launch_id.to_string())
+                .join("cgroup.procs");
+            fs::remove_file(&procs).unwrap();
+            fs::create_dir(&procs).unwrap();
+
+            // Not `Ok(None)`, which would have the frame taken for finished
+            assert!(system
+                .collect_proc_stats(contained(launch_id), 7, "/nonexistent".to_string())
+                .is_err());
+        }
+
+        #[test]
+        fn contained_launch_without_cgroup_is_gone_and_spares_its_session() {
+            // The wrapper pid of a launch whose cgroup was reaped may have been reused by an
+            // unrelated process group.
+            let mut unrelated = Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let launch = contained(Uuid::new_v4());
+            let (_frames, system) = contained_frame(&Uuid::new_v4(), &[]);
+
+            assert!(matches!(
+                system.membership(launch, unrelated.id()),
+                Membership::Gone
+            ));
+            assert_eq!(
+                system.get_proc_lineage(launch, unrelated.id()),
+                Lineage::Gone
+            );
+            assert!(system
+                .collect_proc_stats(launch, unrelated.id(), "/nonexistent".to_string())
+                .unwrap()
+                .is_none());
+            system.kill_session(launch, unrelated.id()).expect("kill");
+            system
+                .force_kill_session(launch, unrelated.id())
+                .expect("force kill");
+
+            assert!(unrelated.try_wait().unwrap().is_none());
+            unrelated.kill().unwrap();
+            unrelated.wait().unwrap();
+        }
+
+        #[test]
+        fn contained_launch_with_unreadable_cgroup_is_unknown_and_spares_its_session() {
+            let mut unrelated = Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let launch = contained(Uuid::new_v4());
+            let dir = TempDir::new().unwrap();
+            // Looking a cgroup up under a file fails with ENOTDIR
+            let not_a_dir = dir.path().join("frames");
+            fs::write(&not_a_dir, "").unwrap();
+            let mut system = setup_test_system(4, 2, 1);
+            system.test_frame_cgroups = Some(FrameCgroups::at(&not_a_dir));
+
+            assert!(matches!(
+                system.membership(launch, unrelated.id()),
+                Membership::Unknown(_)
+            ));
+            assert_eq!(
+                system.get_proc_lineage(launch, unrelated.id()),
+                Lineage::Unknown
+            );
+            assert!(system
+                .collect_proc_stats(launch, unrelated.id(), "/nonexistent".to_string())
+                .is_err());
+            assert!(system.kill_session(launch, unrelated.id()).is_err());
+            assert!(system.force_kill_session(launch, unrelated.id()).is_err());
+
+            assert!(unrelated.try_wait().unwrap().is_none());
+            unrelated.kill().unwrap();
+            unrelated.wait().unwrap();
+        }
+
+        #[test]
+        fn kill_signals_cgroup_members_outside_the_session() {
+            let mut child = sleeper();
+            let launch_id = Uuid::new_v4();
+            let (_frames, system) = contained_frame(&launch_id, &[child.id()]);
+
+            // The child is not in the session of the frame pid, only in the cgroup
+            system
+                .kill_session(contained(launch_id), u32::MAX >> 2)
+                .expect("kill");
+
+            assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        }
+
+        #[test]
+        fn force_kill_uses_cgroup_kill() {
+            let launch_id = Uuid::new_v4();
+            let (frames, system) = contained_frame(&launch_id, &[]);
+
+            system
+                .force_kill_session(contained(launch_id), 42)
+                .expect("force kill");
+
+            let kill_file = frames
+                .path()
+                .join(launch_id.to_string())
+                .join("cgroup.kill");
+            assert_eq!(fs::read_to_string(kill_file).unwrap(), "1");
+        }
+
+        #[test]
+        fn killing_an_earlier_run_spares_the_retry() {
+            // A frame killed and retried on this host before its kill monitor gave up: the
+            // monitor of the first run keeps killing by its own launch id, the retry runs in a
+            // cgroup of its own.
+            let mut retry_process = sleeper();
+            let (first_run, retry) = (contained(Uuid::new_v4()), Uuid::new_v4());
+            let (frames, system) = contained_frame(&retry, &[retry_process.id()]);
+            let first_run_pid = u32::MAX >> 2;
+
+            assert_eq!(
+                system.get_proc_lineage(first_run, first_run_pid),
+                Lineage::Gone
+            );
+            system.kill_session(first_run, first_run_pid).expect("kill");
+            system
+                .force_kill_session(first_run, first_run_pid)
+                .expect("force kill");
+
+            let kill_file = frames.path().join(retry.to_string()).join("cgroup.kill");
+            assert_eq!(fs::read_to_string(kill_file).unwrap(), "");
+            assert!(retry_process.try_wait().unwrap().is_none());
+            retry_process.kill().unwrap();
+            retry_process.wait().unwrap();
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn stats_come_from_cgroup_members_while_the_wrapper_lives() {
+            let mut wrapper = sleeper();
+            let mut leftover = sleeper();
+            let launch = contained(Uuid::new_v4());
+            let (_frames, system) = contained_frame(&launch.id, &[wrapper.id(), leftover.id()]);
+
+            let stats = system
+                .collect_proc_stats(launch, wrapper.id(), "/nonexistent".to_string())
+                .unwrap()
+                .expect("stats while the wrapper is alive");
+            assert_eq!(stats.children.unwrap().children.len(), 2);
+            assert!(stats.rss > 0);
+
+            wrapper.kill().unwrap();
+            wrapper.wait().unwrap();
+            assert!(system
+                .collect_proc_stats(launch, wrapper.id(), "/nonexistent".to_string())
+                .unwrap()
+                .is_none());
+            leftover.kill().unwrap();
+            leftover.wait().unwrap();
+        }
+
+        #[test]
+        fn proc_walk_is_skipped_without_session_frames() {
+            let system = setup_test_system(4, 2, 1);
+            system.write_session_processes().insert(1, vec![1]);
+
+            system.refresh_procs_cache().expect("refresh");
+
+            assert!(system.read_session_processes().is_empty());
+        }
+
+        #[test]
+        fn session_data_requires_the_leader_in_the_latest_refresh() {
+            let system = setup_test_system(4, 2, 1);
+            let (leader, child) = (100, 101);
+            let alive = || ProcessData {
+                rss: 1,
+                pss: 1,
+                virtual_memory: 1,
+                cmd: "cmd".to_string(),
+                state: "S".to_string(),
+                name: "name".to_string(),
+                start_time: 10,
+                run_time: 1,
+            };
+            system.cached_processes.insert(leader, alive());
+            system.cached_processes.insert(child, alive());
+
+            // The leader exited: its stale cache entry must not keep the session alive.
+            system.write_session_processes().insert(leader, vec![child]);
+            assert!(system.calculate_proc_session_data(&leader).is_none());
+
+            system
+                .write_session_processes()
+                .insert(leader, vec![leader, child]);
+            let data = system
+                .calculate_proc_session_data(&leader)
+                .expect("leader is in the latest refresh");
+            assert_eq!(data.start_time, 10);
+            assert!(system.monitored_sessions.contains(&leader));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn sessions_without_live_processes_stop_being_monitored() {
+            let system = setup_test_system(4, 2, 1);
+            let own_session = nix::unistd::getsid(None).unwrap().as_raw() as u32;
+            let dead_session = u32::MAX >> 2;
+            system.monitored_sessions.insert(own_session);
+            system.monitored_sessions.insert(dead_session);
+
+            system.refresh_procs_cache().expect("refresh");
+
+            assert!(system.monitored_sessions.contains(&own_session));
+            assert!(!system.monitored_sessions.contains(&dead_session));
+        }
+    }
+
     // Helper function to create a test system with specified configuration
     fn setup_test_system(
         total_cores: u32,
@@ -1699,6 +2179,7 @@ mod tests {
             session_processes: RwLock::new(HashMap::new()),
             monitored_sessions: DashSet::new(),
             cached_processes: DashMap::new(),
+            test_frame_cgroups: None,
         }
     }
 }

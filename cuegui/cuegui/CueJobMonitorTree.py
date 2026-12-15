@@ -23,6 +23,7 @@ from __future__ import print_function
 from builtins import str
 from builtins import map
 from collections import namedtuple
+import sys
 import time
 
 from qtpy import QtCore
@@ -530,6 +531,7 @@ class CueJobMonitorTree(cuegui.AbstractTreeWidget.AbstractTreeWidget):
         of all updated item ids"""
         if rpcObjects is None:
             return
+        failed = False
         self._itemsLock.lockForWrite()
         self.__sortingPaused = False
         # pylint: disable=broad-except
@@ -556,12 +558,14 @@ class CueJobMonitorTree(cuegui.AbstractTreeWidget.AbstractTreeWidget):
             self.verticalScrollBar().setValue(scrolled)
             self.redraw()
         except Exception:
-            logger.warning("Failed to process update.", exc_info=True)
+            failed = sys.exc_info()
         finally:
             if self.__sortingPaused:
                 self.__sortingPaused = False
                 self.setSortingEnabled(True)
             self._itemsLock.unlock()
+        if failed:  # logged without the lock: a log write can block
+            logger.warning("Failed to process update.", exc_info=failed)
 
     def __pauseSorting(self):
         """Disables sorting until the end of the reconcile."""
@@ -657,6 +661,7 @@ class CueJobMonitorTree(cuegui.AbstractTreeWidget.AbstractTreeWidget):
         counts = cuegui.Utils.countObjectTypes(selectedObjects)
 
         menu = QtWidgets.QMenu()
+        menu.setToolTipsVisible(True)
         if counts["rootgroup"] > 0:
             if counts["group"] > 0 or counts["job"] > 0:
                 if counts["rootgroup"] == 1:
@@ -728,6 +733,9 @@ class CueJobMonitorTree(cuegui.AbstractTreeWidget.AbstractTreeWidget):
             if jobTypes["paused"]:
                 self.__menuActions.jobs().addAction(menu, "resume")
             menu.addSeparator()
+            if jobTypes["hasUnsuccessful"]:
+                self.__menuActions.jobs().addAction(menu, "retryUnsuccessful").setEnabled(
+                    jobTypes["canRetryUnsuccessful"])
             if jobTypes["hasDead"]:
                 self.__menuActions.jobs().addAction(menu, "retryDead")
                 self.__menuActions.jobs().addAction(menu, "eatDead")

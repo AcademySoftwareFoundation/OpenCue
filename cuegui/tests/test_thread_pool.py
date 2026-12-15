@@ -25,6 +25,7 @@ import time
 import unittest
 import weakref
 
+import mock
 import qtpy.QtCore
 
 import cuegui.ThreadPool
@@ -73,6 +74,52 @@ class ThreadPoolTests(unittest.TestCase):
         for thread in threads:
             thread.wait(2000)
             self.app.threads.remove(thread)
+
+
+    def test_workerStoppedBeforeItStartsRunningExits(self):
+        # run() used to set the flag itself, undoing a stop() that came first: the
+        # worker then waited forever and Qt aborted at exit.
+        worker = cuegui.ThreadPool.ThreadPool.WorkerThread('early-stop', self.pool)
+        worker.stop()
+        worker.start()
+        try:
+            self.assertTrue(worker.wait(2000))
+        finally:
+            worker.stop()
+            worker.wait(2000)
+            # Freed now, while Qt is up, not by the pool at interpreter exit.
+            worker.setParent(None)
+            del worker
+
+    def test_queueLogsWithoutHoldingTheQueueMutex(self):
+        # A log write can block (a stalled file system); the workers wait on this mutex.
+        entered = threading.Event()
+        release = threading.Event()
+        ran = threading.Event()
+
+        def busy():
+            entered.set()
+            release.wait()
+
+        self.pool.queue(busy, None, 'busy')
+        self.pool.queue(ran.set, None, 'queued')
+        # The one worker is now in busy(), so it cannot take the mutex during the probe.
+        self.assertTrue(entered.wait(5))
+        mutexFreeWhenLogging = []
+
+        def logDuplicate(*_):
+            free = self.pool._q_mutex.tryLock()  # pylint: disable=protected-access
+            if free:
+                self.pool._q_mutex.unlock()  # pylint: disable=protected-access
+            mutexFreeWhenLogging.append(free)
+
+        with mock.patch.object(cuegui.ThreadPool.logger, 'debug', side_effect=logDuplicate):
+            self.pool.queue(lambda: None, None, 'queued')
+        release.set()
+
+        self.assertEqual([True], mutexFreeWhenLogging)
+        # Ends with the worker idle, not halfway through the queue when tearDown stops it.
+        self.assertTrue(ran.wait(5))
 
     def test_runsCallbackOnGuiThreadWithResult(self):
         workThreads = []

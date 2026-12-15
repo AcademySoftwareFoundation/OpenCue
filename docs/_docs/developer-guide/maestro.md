@@ -89,7 +89,8 @@ maintenance thread's job (`clearOrphanedProcs`), not the tick's. That pipeline:
       host in one tick and, within a show's tier, contending layers share the
       tick in proportion to their weight. A layer planned in an earlier group enters with only its
       remaining frames (`takeTickWideRemainder`). A candidate that stays
-      blocked long enough and is wide enough records a reservation *request*.
+      blocked long enough and is wide against its competitors records a
+      reservation *request*.
 4. **Grant reservations**: after all groups, order the requests by a
    priority-weighted lottery and reconcile each grantee's reservation count
    under the per-class and max-grantees caps (section 3.2).
@@ -228,19 +229,67 @@ conservative backfill):
 
 - **Blocked-debt gate (when may a layer reserve).** Each layer carries a
   leaky bucket of net blocked time (`blockedDebtMs`): it grows while the
-  layer is blocked (waiting frames, dispatched nothing this tick) and decays
-  1:1 while it places. A layer qualifies to reserve only once its debt
+  layer is blocked for a reason a reservation can fix, and decays 1:1 on
+  every other tick. A layer qualifies to reserve only once its debt
   reaches `reservationBlockMs` (default 5 min). Using net debt rather than a
   "continuously blocked" timer means a job that only *crawls*, winning the
   odd gap that would reset a continuous timer, still earns a reservation.
-- **Width gate (which layers may reserve), always on.** A reservation exists
-  to drain a host for a frame too wide to fit otherwise. A layer may reserve
-  only if its per-frame core request is at least
-  `RESERVATION_MIN_HOST_FRACTION` (0.5) of the **largest** host in its group.
-  Without this gate the narrow small-frame stream, which never actually
-  needed a reservation because it runs the instant any core frees, floods the
-  reservation budget and locks out the wide jobs the budget was meant for.
-  This gate is not configurable.
+  Whether the layer is blocked comes from the same waitlist reason the stat
+  line reports (`waitlistReason`, `debtAccrues`):
+
+  | Waitlist reason | Meaning | Debt |
+  |---|---|---|
+  | `capacity` | idle cores in the group can't cover one frame (also the starvation case: the stream refills every freed core) | accrues |
+  | `no fit` | idle cores exist but no single host fits it in cores, memory or gpu | accrues |
+  | `held` | every fitting idle host is reserved for another layer | accrues (a reservation of its own targets a free host) |
+  | `share` | the layer is at its own per-host share on every fitting host | decays |
+  | `no license` | a FRAME-limit budget is spent, or no host the layer fits, idle or busy, can give it a HOST-limit seat | decays |
+  | `limit` | job, show or folder cap | decays |
+
+  A layer that placed this tick, or has no waiting frames, decays too. A
+  layer bound to HOST limits whose seat is held by a busy fitting host still
+  accrues (freed cores there would let it run), even when some idle host fits
+  it but can't give it a seat: its fit is judged only on hosts it can get a
+  seat on. When it reserves it
+  targets only hosts it can get a seat on: hosts already holding the seat, or
+  any host while seats remain. Its reservation cap still counts every fitting
+  host in the group, so one seated host is not capped to zero. A host it already holds is not released if its
+  seat goes away; seat counts fluctuate and releasing on them would thrash.
+- **Width gate (which layers may reserve).** A reservation exists to drain a
+  host for a frame that starves because **smaller competitors take freed cores
+  before enough of them pile up on one host**. When cores free one at a time, a
+  frame of size `c` takes them as soon as `c` are free while a frame of size
+  `k` needs `k`; with `k ≫ c` the smaller frame wins almost every time. So
+  width is judged against the **smallest competitor**, not against the host:
+
+  ```
+  memPerCore    = Σ memTotal / Σ coresTotal                      over the group's hosts
+  width(frame)  = max(cores, memKb / memPerCore)                  core-equivalents
+  stream        = waiting-frame-weighted median width of the group's other
+                  candidates with waiting frames, before placement (undefined if none)
+  occupant      = max(Σ busyCores, Σ busyMemKb / memPerCore) / Σ runningProcs
+                  over the hosts the layer can ever fit           (undefined if no procs)
+  competitor    = max(1, min of the defined ones)
+  wide          = competitor defined && width(layer) >= R * competitor
+  ```
+
+  `R` is `maestro.reservation_width_ratio` (default 4). Width is in
+  core-equivalents (dominant-resource sizing), so a 1-core, 64 GB frame on
+  4 GB-per-core hosts is 16 wide and qualifies, while a 1-core, 1 GB frame
+  is 1 wide and does not. The **stream** is what competes for the next freed
+  cores; the judged layer is left out, so a wide layer's own backlog can't
+  set its competitor. The **occupants** are what runs on the fitting hosts
+  now, which also covers legacy-dispatched work in `managed` mode. Both are
+  taken before the tick's placements, so a stream that books every waiting
+  frame this tick still counts as a competitor. The **floor of one
+  core-equivalent** means a layer needs at least `R` core-equivalents to be
+  wide, so the narrow small-frame stream, which never needed a reservation
+  because it runs the instant any core frees, can't flood the reservation
+  budget. With no competitor at all, cores pile up on their own and no layer
+  is wide. The gate runs only for layers that are blocked past the debt
+  threshold and hold no reservation yet; a layer that already holds
+  reservations keeps requesting whatever the gate says, so its own frames
+  starting to run never cost it the hosts it has reserved.
 - **Capacity cap.** Reservations may hold at most `reservationMaxFraction`
   (default 0.5) of the hosts that can fit the layer, and at most
   `maestro.reservation_max_grantees` (default 8) distinct layers may hold
@@ -885,6 +934,7 @@ already takes most of the load off it.
 | `maestro.reservation_block_seconds` | `300` | Net blocked time a layer must accrue before it may reserve. |
 | `maestro.reservation_max_fraction` | `0.5` | Max fraction of a layer's fitting hosts that reservations may hold. |
 | `maestro.reservation_max_grantees` | `8` | Max distinct layers holding reservations farm-wide. |
+| `maestro.reservation_width_ratio` | `4` | Width gate (§3.2): a blocked layer may reserve only if its frame width (cores or memory, in core-equivalents) is at least this many times its smallest competitor's, the waiting stream in its group or the frames running on the hosts it fits. Higher is stricter; values below 1 are clamped to 1. |
 | `maestro.backfill_enabled` | `true` | Allow lower-priority frames to backfill draining reserved hosts. |
 | `maestro.locality_enabled` | `true` | Prefer hosts already running the layer (co-locality / cache coherence). |
 | `maestro.locality_bonus` | `8.0` | Score bonus for a co-located host. Applied after fit/reservation filtering, so it never overrides them. |
@@ -915,10 +965,6 @@ already takes most of the load off it.
 | `maestro.forward_breaker_cooldown_s` | `30` | While open, managed-show reports take the instant local fallback with no gRPC call; after the cooldown the next report is the probe. |
 | `dispatcher.job_frame_dispatch_max` | `8` | The legacy per-call cap on a job's bookings. Not applied by Maestro: `planHost` reads nothing and plans exactly the slice it is handed, sized by the planner. |
 | `dispatcher.host_frame_dispatch_max` | `12` | The legacy per-call cap on a host's bookings. Not applied by Maestro: a host's bookings per tick are the slices the planner accounted for it, each delivered whole. |
-
-The reservation **width gate** (`RESERVATION_MIN_HOST_FRACTION`, 0.5 of the
-largest host in a group) is deliberately a fixed constant, not a property:
-loosening it reintroduces the small-frame flooding it exists to prevent.
 
 **Rollback** is a single flag: set `maestro.enabled=no` and the legacy
 dispatcher resumes on the next Cuebot restart (the property is read from

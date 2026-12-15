@@ -257,9 +257,10 @@ class SubBookingBarDelegate(AbstractDelegate):
         # This itemFromIndex could cause problems
         sub = self.parent().itemFromIndex(index).rpcObject
 
-        # The total allocation core count x 100 to match sub value
+        # The total allocation core count x 100 to match sub value; 0 (background only)
+        # until the allocation has been fetched
         alloc_obj = index.data(QtCore.Qt.DisplayRole)
-        alloc_size = (alloc_obj.data.stats.cores) * 100
+        alloc_size = alloc_obj.data.stats.cores * 100 if alloc_obj is not None else 0
 
         rect = option.rect.adjusted(12, 6, -12, -6)
         painter.save()
