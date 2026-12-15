@@ -13,6 +13,10 @@ lint_package() {
   echo "Running lint for ${package}/..."
   pushd "${package}"
   case "${package}" in
+    proto)
+      python -m pylint --rcfile=../ci/pylintrc_main --ignore-patterns=".*_pb2.*\\.py$" opencue_proto
+      python -m pylint --rcfile=../ci/pylintrc_test tests
+      ;;
     pycue)
       python -m pylint --rcfile=../ci/pylintrc_main FileSequence
       python -m pylint --rcfile=../ci/pylintrc_main opencue

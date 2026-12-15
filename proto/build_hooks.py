@@ -1,4 +1,3 @@
-
 """
 Custom build script for building the package
 """
@@ -22,7 +21,7 @@ class CustomBuildHook(BuildHookInterface):
     It performs the following main tasks:
     1. Locates all `.proto` files within the project's `proto/` subdirectory.
     2. Invokes the `grpc_tools.protoc` compiler to generate the corresponding
-       Python modules (`_pb2.py`) and gRPC service modules (`_pb2_grpc.py`).
+       Python modules (`_pb2.py`).
     3. Places the generated Python files into the `opencue_proto/`
        subdirectory, making them available for inclusion in the final package.
     4. Post-processes the generated Python files to modify imports between
@@ -37,8 +36,10 @@ class CustomBuildHook(BuildHookInterface):
         # Compile protocol buffers
         proto_dir = os.path.join(self.root, "src")
         output_dir = os.path.join(self.root, "opencue_proto")
-        if not os.path.exists(output_dir):
-            os.makedirs(output_dir)
+
+        for stale_file in glob.glob(os.path.join(output_dir, "*_pb2*.py")):
+            os.remove(stale_file)
+
         proto_files = [f for f in os.listdir(proto_dir) if f.endswith(".proto")]
 
         if not proto_files:
@@ -51,7 +52,6 @@ class CustomBuildHook(BuildHookInterface):
             "grpc_tools.protoc",
             f"-I={proto_dir}",
             f"--python_out={output_dir}",
-            f"--grpc_python_out={output_dir}",
         ] + [os.path.join(proto_dir, f) for f in proto_files]
 
         print(f"Compiling protocol buffers: {' '.join(command)}")

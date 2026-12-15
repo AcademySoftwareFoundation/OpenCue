@@ -25,7 +25,7 @@ try:
 except ImportError:
     # Python < 3.8
     try:
-        import pkg_resources
+        import pkg_resources  # pylint: disable=import-error
 
         __version__ = pkg_resources.get_distribution("opencue_cuenimby").version
     except Exception:

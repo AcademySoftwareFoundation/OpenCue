@@ -30,19 +30,13 @@ import logging
 import os
 import platform
 import subprocess
+import threading
 import time
 
-# Disable GRPC fork support to avoid the warning:
-#  "fork_posix.cc Other threads are currently calling into gRPC, skipping fork() handlers"
-# Adding this environment variable doesn't change the server behaviour
-os.environ["GRPC_ENABLE_FORK_SUPPORT"] = "false"
+from opencue_proto import report_pb2
+from opencue_proto import rqd_pb2
+from opencue_proto import rpc
 
-# pylint: disable=wrong-import-position
-import grpc
-
-import opencue_proto.report_pb2
-import opencue_proto.report_pb2_grpc
-import opencue_proto.rqd_pb2_grpc
 import rqd.rqconstants
 import rqd.rqexceptions
 import rqd.rqdservicers
@@ -50,6 +44,9 @@ import rqd.rqutil
 
 
 log = logging.getLogger(__name__)
+
+RqdReportInterfaceStub = rpc.stub_factory(
+    report_pb2, 'RqdReportInterface')
 
 
 class RunningFrame(object):
@@ -89,7 +86,7 @@ class RunningFrame(object):
 
     def runningFrameInfo(self):
         """Returns the RunningFrameInfo object"""
-        runningFrameInfo = opencue_proto.report_pb2.RunningFrameInfo(
+        runningFrameInfo = report_pb2.RunningFrameInfo(
             resource_id=self.runFrame.resource_id,
             job_id=self.runFrame.job_id,
             job_name=self.runFrame.job_name,
@@ -123,11 +120,11 @@ class RunningFrame(object):
         :return: serialized children proc host stats
         :rtype: opencue_proto.report_pb2.ChildrenProcStats
         """
-        childrenProc = opencue_proto.report_pb2.ChildrenProcStats()
+        childrenProc = report_pb2.ChildrenProcStats()
         for proc, values in self.childrenProcs.items():
-            procStats = opencue_proto.report_pb2.ProcStats()
-            procStatFile = opencue_proto.report_pb2.Stat()
-            procStatmFile = opencue_proto.report_pb2.Statm()
+            procStats = report_pb2.ProcStats()
+            procStatFile = report_pb2.Stat()
+            procStatmFile = report_pb2.Statm()
 
             procStatFile.pid = proc
             procStatFile.name = values["name"] if values["name"] else ""
@@ -196,7 +193,7 @@ class GrpcServer(object):
 
     def __init__(self, rqCore):
         self.rqCore = rqCore
-        self.server = grpc.server(
+        self.server = rpc.server(
             futures.ThreadPoolExecutor(max_workers=rqd.rqconstants.RQD_GRPC_MAX_WORKERS))
         self.servicers = ['RqdInterfaceServicer']
         listenAddress = "[::]"
@@ -208,9 +205,11 @@ class GrpcServer(object):
     def addServicers(self):
         """Registers the gRPC servicers defined in rqdservicers.py."""
         for servicer in self.servicers:
-            addFunc = getattr(opencue_proto.rqd_pb2_grpc, 'add_{0}_to_server'.format(servicer))
+            service_name = (
+                servicer[:-len('Servicer')] if servicer.endswith('Servicer') else servicer
+            )
             servicerClass = getattr(rqd.rqdservicers, servicer)
-            addFunc(servicerClass(self.rqCore), self.server)
+            self.server.add_service(rqd_pb2, service_name, servicerClass(self.rqCore))
 
     def connectGrpcWithRetries(self):
         """Connects to the Cuebot gRPC, with built-in retries."""
@@ -218,9 +217,9 @@ class GrpcServer(object):
             try:
                 self.rqCore.grpcConnected()
                 break
-            except grpc.RpcError as exc:
+            except rpc.RpcError as exc:
                 # pylint: disable=no-member
-                if exc.code() == grpc.StatusCode.UNAVAILABLE:
+                if exc.code() == rpc.StatusCode.UNAVAILABLE:
                     log.warning(
                         'GRPC connection failed. Retrying in %s seconds',
                         rqd.rqconstants.RQD_GRPC_CONNECTION_ATTEMPT_SLEEP_SEC)
@@ -243,10 +242,16 @@ class GrpcServer(object):
         self.serve()
         self.stayAlive()
 
-    def shutdown(self):
+    def shutdown(self, wait=True):
         """Stops the gRPC server."""
         log.warning('Stopping grpc server.')
-        self.server.stop(10)
+        if wait:
+            self.server.stop(10)
+            return None
+        thread = threading.Thread(
+            target=self.server.stop, args=(10,), daemon=True)
+        thread.start()
+        return thread
 
     def stayAlive(self):
         """Runs forever until killed."""
@@ -264,17 +269,110 @@ class Network(object):
         self.rqCore = rqCore
         self.grpcServer = None
         self.channel = None
+        self._stop_thread = None
+        self._stop_event = None
+        self._stop_initiator = None
+        self._stop_pending = False
+        self._start_thread_id = None
+        self._stop_lock = threading.Lock()
 
     def start_grpc(self):
         """Starts the gRPC server."""
-        self.grpcServer = GrpcServer(self.rqCore)
-        self.grpcServer.serveForever()
+        with self._stop_lock:
+            if self._stop_pending:
+                return
+            self._start_thread_id = threading.get_ident()
+            self._stop_thread = None
+            self._stop_event = None
+            self._stop_initiator = None
+            self.grpcServer = GrpcServer(self.rqCore)
+            grpc_server = self.grpcServer
+        try:
+            if not self._stop_pending:
+                grpc_server.serveForever()
+        finally:
+            with self._stop_lock:
+                if self._start_thread_id == threading.get_ident():
+                    self._start_thread_id = None
 
-    def stopGrpc(self):
+    def stopGrpc(self, wait=True):
         """Stops the gRPC server."""
-        if self.grpcServer:
-            self.grpcServer.shutdown()
-            del self.grpcServer
+        server_to_stop = None
+        stop_thread = None
+        stop_event = None
+        is_sync_initiator = False
+
+        # If called from signal handler on the thread holding start_grpc's lock,
+        # or if non-blocking acquisition fails, don't block. Defer or offload stop.
+        current_thread = threading.get_ident()
+        if self._start_thread_id == current_thread:
+            self._stop_pending = True
+            stop_worker = threading.Thread(
+                target=self.stopGrpc, kwargs={'wait': True}, daemon=True
+            )
+            stop_worker.start()
+            return stop_worker
+
+        # pylint: disable=consider-using-with
+        acquired = self._stop_lock.acquire(blocking=wait)
+        # pylint: enable=consider-using-with
+        if not acquired:
+            self._stop_pending = True
+            stop_worker = threading.Thread(
+                target=self.stopGrpc, kwargs={'wait': True}, daemon=True
+            )
+            stop_worker.start()
+            return stop_worker
+
+        try:
+            self._stop_pending = True
+            if self._stop_thread is not None:
+                stop_thread = self._stop_thread
+            elif self._stop_event is not None:
+                stop_event = self._stop_event
+            elif self.grpcServer is not None:
+                if wait:
+                    server_to_stop = self.grpcServer
+                    self.grpcServer = None
+                    stop_event = threading.Event()
+                    self._stop_event = stop_event
+                    self._stop_initiator = threading.get_ident()
+                    is_sync_initiator = True
+                else:
+                    self._stop_thread = self.grpcServer.shutdown(wait=False)
+                    stop_thread = self._stop_thread
+                    self.grpcServer = None
+        finally:
+            self._stop_lock.release()
+
+        if is_sync_initiator:
+            try:
+                server_to_stop.shutdown(wait=True)
+            finally:
+                stop_event.set()
+                with self._stop_lock:
+                    if self._stop_event is stop_event:
+                        self._stop_event = None
+                        self._stop_initiator = None
+            return None
+
+        if stop_event is not None:
+            if wait and self._stop_initiator != threading.get_ident():
+                stop_event.wait()
+                return None
+            waiter = threading.Thread(target=stop_event.wait, daemon=True)
+            waiter.start()
+            return waiter
+
+        if stop_thread is not None:
+            if wait:
+                stop_thread.join()
+                with self._stop_lock:
+                    if self._stop_thread is stop_thread:
+                        self._stop_thread = None
+            return stop_thread
+
+        return None
 
     def closeChannel(self):
         """Closes the gRPC channel."""
@@ -292,7 +390,7 @@ class Network(object):
                     sleeping_policy=ExponentialBackoff(init_backoff_ms=100,
                                                        max_backoff_ms=1600,
                                                        multiplier=2),
-                    status_for_retry=(grpc.StatusCode.UNAVAILABLE,),
+                    status_for_retry=(rpc.StatusCode.UNAVAILABLE,),
                 ),
             )
 
@@ -300,32 +398,33 @@ class Network(object):
             if len(cuebots) == 0:
                 raise rqd.rqexceptions.RqdException("CUEBOT_HOSTNAME is empty")
             shuffle(cuebots)
-            self.channel = grpc.insecure_channel('%s:%s' % (cuebots[0],
-                                                            rqd.rqconstants.CUEBOT_GRPC_PORT))
-            self.channel = grpc.intercept_channel(self.channel, *interceptors)
+            self.channel = rpc.insecure_channel(
+                '%s:%s' % (cuebots[0], rqd.rqconstants.CUEBOT_GRPC_PORT),
+                options=[('grpc.max_receive_message_length', 4 * 1024 * 1024)])
+            self.channel = rpc.intercept_channel(self.channel, *interceptors)
             atexit.register(self.closeChannel)
 
     def __getReportStub(self):
         self.__getChannel()
-        return opencue_proto.report_pb2_grpc.RqdReportInterfaceStub(self.channel)
+        return RqdReportInterfaceStub(self.channel)
 
     def reportRqdStartup(self, report):
         """Wraps the ability to send a startup report to rqd via grpc"""
         stub = self.__getReportStub()
-        request = opencue_proto.report_pb2.RqdReportRqdStartupRequest(boot_report=report)
+        request = report_pb2.RqdReportRqdStartupRequest(boot_report=report)
         stub.ReportRqdStartup(request, timeout=rqd.rqconstants.RQD_TIMEOUT)
 
     def reportStatus(self, report):
         """Wraps the ability to send a status report to the cuebot via grpc"""
         stub = self.__getReportStub()
-        request = opencue_proto.report_pb2.RqdReportStatusRequest(host_report=report)
+        request = report_pb2.RqdReportStatusRequest(host_report=report)
         stub.ReportStatus(request, timeout=rqd.rqconstants.RQD_TIMEOUT)
 
     def reportRunningFrameCompletion(self, report):
         """Wraps the ability to send a running frame completion report
            to the cuebot via grpc"""
         stub = self.__getReportStub()
-        request = opencue_proto.report_pb2.RqdReportRunningFrameCompletionRequest(
+        request = report_pb2.RqdReportRunningFrameCompletionRequest(
             frame_complete_report=report)
         stub.ReportRunningFrameCompletion(request, timeout=rqd.rqconstants.RQD_TIMEOUT)
 
@@ -370,15 +469,12 @@ class ExponentialBackoff(SleepingPolicy):
         time.sleep(sleep_time_ms / 1000.0)
 
 
-class RetryOnRpcErrorClientInterceptor(
-    grpc.UnaryUnaryClientInterceptor,
-    grpc.StreamUnaryClientInterceptor
-):
+class RetryOnRpcErrorClientInterceptor(rpc.UnaryUnaryClientInterceptor):
     """
     Implement Client/Stream interceptors for GRPC channels to retry
     calls that failed with retry-able states. This is required for
     handling server interruptions that are not automatically handled
-    by grpc.insecure_channel
+    by insecure_channel
     """
     def __init__(self,
                  max_attempts,
@@ -395,10 +491,10 @@ class RetryOnRpcErrorClientInterceptor(
             try:
                 return continuation(client_call_details,
                                     request_or_iterator)
-            except grpc.RpcError as response:
-                # Return if it was last attempt
+            except rpc.RpcError as response:
+                # Raise if it was last attempt
                 if attempt == (self._max_attempts - 1):
-                    return response
+                    raise
 
                 # If status code is not in retryable status codes
                 # pylint: disable=no-member
@@ -406,7 +502,7 @@ class RetryOnRpcErrorClientInterceptor(
                         and hasattr(response, 'code') \
                         and response.code() \
                         not in self._retry_statuses:
-                    return response
+                    raise
 
                 self._sleeping_policy.sleep(attempt)
 
@@ -414,9 +510,3 @@ class RetryOnRpcErrorClientInterceptor(
                               request):
         return self._intercept_call(continuation, client_call_details,
                                     request)
-
-    def intercept_stream_unary(
-            self, continuation, client_call_details, request_iterator
-    ):
-        return self._intercept_call(continuation, client_call_details,
-                                    request_iterator)
