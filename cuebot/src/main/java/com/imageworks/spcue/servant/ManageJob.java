@@ -331,8 +331,8 @@ public class ManageJob extends JobInterfaceGrpc.JobInterfaceImplBase {
      */
     private void rejectLaunch(EntityCreationError e, StreamObserver<?> responseObserver) {
         logger.info("Rejected job launch: " + e.getMessage());
-        responseObserver.onError(Status.ALREADY_EXISTS.withDescription(e.getMessage())
-                .withCause(e).asRuntimeException());
+        responseObserver.onError(Status.ALREADY_EXISTS.withDescription(e.getMessage()).withCause(e)
+                .asRuntimeException());
     }
 
     @Override

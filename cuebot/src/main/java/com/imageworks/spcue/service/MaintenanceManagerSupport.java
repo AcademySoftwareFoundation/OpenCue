@@ -468,8 +468,8 @@ public class MaintenanceManagerSupport {
             try {
                 dispatchSupport.lostProc(proc, proc.getName() + " was marked as down.",
                         Dispatcher.EXIT_STATUS_DOWN_HOST);
-                logger.info("removed proc " + proc.getProcId() + " on down host "
-                        + proc.getName() + ", frame " + proc.getFrameId());
+                logger.info("removed proc " + proc.getProcId() + " on down host " + proc.getName()
+                        + ", frame " + proc.getFrameId());
             } catch (Exception e) {
                 logger.info("failed to down  proc: " + proc.getName() + " " + e);
             }
