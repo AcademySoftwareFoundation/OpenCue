@@ -83,6 +83,34 @@ class UtilsTests(unittest.TestCase):
             'redirect_wasted_cores_threshold': 100,
         }, result)
 
+
+class UtilsOutputFromFrameTests(unittest.TestCase):
+    @staticmethod
+    def _layerAndFrame(outputs, frameNumber=5):
+        layer = mock.Mock()
+        layer.getOutputPaths.return_value = outputs
+        frame = mock.Mock()
+        frame.number.return_value = frameNumber
+        return layer, frame
+
+    def test_shouldReturnFramePathForSequence(self):
+        layer, frame = self._layerAndFrame(['/shots/out/2kdcs_lnf_exr/beauty.#.exr'])
+
+        self.assertEqual(['/shots/out/2kdcs_lnf_exr/beauty.5.exr'],
+                         cuegui.Utils.getOutputFromFrame(layer, frame))
+
+    def test_shouldReturnPathAsIsForNonSequence(self):
+        layer, frame = self._layerAndFrame(['/scratch/data/buildings/bldg.abc'])
+
+        self.assertEqual(['/scratch/data/buildings/bldg.abc'],
+                         cuegui.Utils.getOutputFromFrame(layer, frame))
+
+    def test_shouldReturnEmptyListWithoutOutputs(self):
+        layer, frame = self._layerAndFrame([])
+
+        self.assertEqual([], cuegui.Utils.getOutputFromFrame(layer, frame))
+
+
 @mock.patch('opencue.cuebot.Cuebot.getStub', new=mock.Mock())
 class UtilsViewerTests(unittest.TestCase):
     def test_shouldLaunchViewerUsingEmptyPaths(self):
