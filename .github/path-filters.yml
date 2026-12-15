@@ -83,6 +83,9 @@ cueweb:
 gateway:
   - "rest_gateway/**"
 
+gha-scaler:
+  - "gha_scaler/**"
+
 integration:
   - "docker-compose.yml"
   - ".dockerignore"

@@ -35,6 +35,7 @@ jobs:
       rust_windows: ${{ steps.plan.outputs.rust_windows }}
       cueweb: ${{ steps.plan.outputs.cueweb }}
       gateway: ${{ steps.plan.outputs.gateway }}
+      gha_scaler: ${{ steps.plan.outputs.gha_scaler }}
       integration: ${{ steps.plan.outputs.integration }}
       cuebot_packages: ${{ steps.plan.outputs.cuebot_packages }}
     steps:
@@ -123,6 +124,12 @@ jobs:
     if: needs.changes.outputs.gateway == 'true'
     uses: ./.github/workflows/rest-gateway.yml
 
+  gha-scaler:
+    name: GHA scaler
+    needs: changes
+    if: needs.changes.outputs.gha_scaler == 'true'
+    uses: ./.github/workflows/gha-scaler.yml
+
   integration:
     name: Integration
     needs: changes
@@ -145,6 +152,7 @@ jobs:
       - rust
       - cueweb
       - rest-gateway
+      - gha-scaler
       - integration
     runs-on: ubuntu-24.04
     timeout-minutes: 5

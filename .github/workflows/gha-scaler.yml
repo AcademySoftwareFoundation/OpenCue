@@ -1,0 +1,79 @@
+name: GHA scaler
+
+# Runs cue-gha-scaler's Go tests, checks the runner entrypoint and builds the image.
+
+on:
+  workflow_call:
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: gha_scaler
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: gha_scaler/go.mod
+          cache-dependency-path: gha_scaler/go.sum
+
+      - name: Install Protocol Buffers Compiler
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          # Same protoc as Ubuntu 24.04's protobuf-compiler package.
+          version: "21.12"
+          repo-token: ${{ github.token }}
+
+      # The tools go.mod lists, at the versions it pins.
+      - name: Install protoc plugins
+        run: go install tool
+
+      - name: Generate protobuf code
+        run: ./generate_proto.sh
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Run unit tests with coverage
+        run: |
+          go test -race -coverprofile=coverage.out -covermode=atomic ./...
+          go tool cover -func=coverage.out
+
+      # shellcheck comes with the Ubuntu runner image.
+      - name: Check the runner scripts
+        run: shellcheck runner/entrypoint.sh runner/gc.sh
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: gha-scaler-coverage
+          path: gha_scaler/coverage.out
+
+  image:
+    name: Build image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build GHA scaler image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: gha_scaler/Dockerfile
+          tags: opencuebuild/cue-gha-scaler:ci
+          build-args: VERSION=${{ github.sha }}
+          cache-from: type=gha,scope=gha-scaler
+          # Only master writes the cache, which every pull request can read.
+          cache-to: ${{ github.ref == 'refs/heads/master' && 'type=gha,scope=gha-scaler,mode=max' || '' }}

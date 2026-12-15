@@ -49,6 +49,7 @@ JOB_FILTERS = {
     "rust_windows": {"rqd", "proto"},
     "cueweb": {"cueweb"},
     "gateway": {"gateway", "proto"},
+    "gha_scaler": {"gha-scaler", "proto"},
     "integration": {"integration", "proto", "cuebot-packages"},
     # Builds the Cuebot jar and RPM in the integration job.
     "cuebot_packages": {"cuebot-packages"},

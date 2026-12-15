@@ -1,0 +1,8 @@
+# Generated protobuf and gRPC code (generate_proto.sh)
+/gen/
+
+# Build output
+/cue-gha-scaler
+
+# Coverage output
+*.out
