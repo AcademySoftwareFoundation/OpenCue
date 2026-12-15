@@ -13,6 +13,8 @@
 use uuid::Uuid;
 
 pub mod capabilities;
+#[cfg(unix)]
+pub mod cgroup;
 #[cfg(any(target_os = "linux", all(target_os = "macos", debug_assertions)))]
 pub mod linux;
 pub mod machine;

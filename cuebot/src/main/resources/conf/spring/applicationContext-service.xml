@@ -135,25 +135,27 @@
     <property name="shutdownDrainMs" value="${healthy_threadpool.shutdown_drain_ms:60000}"/>
   </bean>
   <bean id="reportQueue" class="com.imageworks.spcue.dispatcher.HostReportQueue" destroy-method="shutdown" depends-on="cueDataSource,rqdClient">
-    <constructor-arg index="0" type="int">
+    <constructor-arg index="0" type="java.lang.String" value="reportQueue"/>
+    <constructor-arg index="1" type="int">
       <value>${report_queue.threadPoolSizeInitial}</value>
     </constructor-arg>
-    <constructor-arg index="1" type="int">
+    <constructor-arg index="2" type="int">
       <value>${report_queue.threadPoolSizeMax}</value>
     </constructor-arg>
-    <constructor-arg index="2" type="int">
+    <constructor-arg index="3" type="int">
       <value>${report_queue.queueSize}</value>
     </constructor-arg>
     <property name="shutdownDrainMs" value="${host_report_queue.shutdown_drain_ms:60000}"/>
   </bean>
   <bean id="killQueue" class="com.imageworks.spcue.dispatcher.HostReportQueue" destroy-method="shutdown" depends-on="cueDataSource,rqdClient">
-    <constructor-arg index="0" type="int">
+    <constructor-arg index="0" type="java.lang.String" value="killQueue"/>
+    <constructor-arg index="1" type="int">
       <value>${kill_queue.threadPoolSizeInitial}</value>
     </constructor-arg>
-    <constructor-arg index="1" type="int">
+    <constructor-arg index="2" type="int">
       <value>${kill_queue.threadPoolSizeMax}</value>
     </constructor-arg>
-    <constructor-arg index="2" type="int">
+    <constructor-arg index="3" type="int">
       <value>${kill_queue.queueSize}</value>
     </constructor-arg>
     <property name="shutdownDrainMs" value="${host_report_queue.shutdown_drain_ms:60000}"/>

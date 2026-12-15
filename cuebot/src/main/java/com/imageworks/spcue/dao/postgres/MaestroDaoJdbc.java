@@ -71,7 +71,8 @@ public class MaestroDaoJdbc extends JdbcDaoSupport implements MaestroDao {
             + "  h.int_gpus_idle, "
             + "  h.int_gpu_mem, "
             + "  h.int_gpu_mem_idle, "
-            + "  h.int_procs, "
+            // host.int_procs is the physical CPU count; the frames running there are its procs.
+            + "  (SELECT COUNT(*) FROM proc p WHERE p.pk_host = h.pk_host) AS running_procs, "
             + "  h.str_tags, "
             + "  hs.str_os "
             + "FROM host h, host_stat hs, alloc a "
@@ -206,7 +207,7 @@ public class MaestroDaoJdbc extends JdbcDaoSupport implements MaestroDao {
             host.gpusIdle = rs.getInt("int_gpus_idle");
             host.gpuMemTotal = rs.getLong("int_gpu_mem");
             host.gpuMemIdle = rs.getLong("int_gpu_mem_idle");
-            host.runningProcs = rs.getInt("int_procs");
+            host.runningProcs = rs.getInt("running_procs");
             host.tagsRaw = rs.getString("str_tags");
             host.os = rs.getString("str_os");
             return host;

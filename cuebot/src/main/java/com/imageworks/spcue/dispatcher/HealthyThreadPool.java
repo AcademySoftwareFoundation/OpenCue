@@ -30,7 +30,7 @@ public class HealthyThreadPool extends ThreadPoolExecutor {
     private final int healthThreshold;
     private final int poolSize;
     private final int minUnhealthyPeriodMin;
-    private final QueueRejectCounter rejectCounter = new QueueRejectCounter();
+    private final QueueRejectCounter rejectCounter;
     private final Cache<String, KeyRunnable> taskCache;
     private final String name;
     private Date lastCheck = new Date();
@@ -77,6 +77,7 @@ public class HealthyThreadPool extends ThreadPoolExecutor {
         this.poolSize = poolSize;
         this.minUnhealthyPeriodMin = minUnhealthyPeriodMin;
         this.baseSleepTimeMillis = baseSleepTimeMillis;
+        this.rejectCounter = new QueueRejectCounter(name);
         this.setRejectedExecutionHandler(rejectCounter);
 
         this.taskCache = CacheBuilder.newBuilder().expireAfterWrite(3, TimeUnit.MINUTES)

@@ -186,15 +186,35 @@ impl Default for MachineConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::{io::Write, time::Duration};
 
     use tempfile::Builder;
 
-    use super::{Config, MachineConfig};
+    use super::{Config, MachineConfig, RunnerConfig, MAX_FRAME_CGROUP_KILL_GRACE};
 
     #[test]
     fn machine_config_defaults_to_unlocked_nimby_startup() {
         assert!(!MachineConfig::default().nimby_lock_by_default);
+    }
+
+    #[test]
+    fn frame_cgroup_kill_grace_is_between_a_second_and_an_hour() {
+        let mut config = RunnerConfig {
+            frame_cgroup_kill_grace_period: Duration::ZERO,
+            ..Default::default()
+        };
+        assert_eq!(config.frame_cgroup_kill_grace(), Duration::from_secs(1));
+
+        config.frame_cgroup_kill_grace_period = Duration::from_secs(45);
+        assert_eq!(config.frame_cgroup_kill_grace(), Duration::from_secs(45));
+
+        config.frame_cgroup_kill_grace_period = Duration::from_secs(u64::MAX);
+        assert_eq!(
+            config.frame_cgroup_kill_grace(),
+            MAX_FRAME_CGROUP_KILL_GRACE
+        );
+        // Deadlines derived from the grace must not overflow.
+        let _ = std::time::Instant::now() + config.frame_cgroup_kill_grace();
     }
 
     #[test]
@@ -224,6 +244,41 @@ mod tests {
 
         assert!(config.machine.nimby_mode);
         assert!(config.machine.nimby_lock_by_default);
+    }
+
+    #[test]
+    fn frame_cgroups_are_enabled_by_default_on_linux_only() {
+        assert_eq!(
+            super::RunnerConfig::default().frame_cgroups,
+            cfg!(target_os = "linux")
+        );
+    }
+
+    #[test]
+    fn load_file_reads_frame_cgroup_settings() {
+        let mut config_file = Builder::new()
+            .suffix(".yaml")
+            .tempfile()
+            .expect("temp config file");
+        writeln!(
+            config_file,
+            "runner:\n  frame_cgroups: true\n  frame_cgroup_kill_grace_period: 1m"
+        )
+        .expect("write config");
+
+        let config = Config::load_file(
+            config_file
+                .path()
+                .to_str()
+                .expect("config path should be valid UTF-8"),
+        )
+        .expect("config should load");
+
+        assert!(config.runner.frame_cgroups);
+        assert_eq!(
+            config.runner.frame_cgroup_kill_grace_period,
+            std::time::Duration::from_secs(60)
+        );
     }
 
     #[test]
@@ -412,6 +467,19 @@ pub struct RunnerConfig {
     #[serde(with = "humantime_serde")]
     pub kill_monitor_timeout: Duration,
     pub force_kill_after_timeout: bool,
+    /// Contain each frame in its own cgroup (`<service>/frames/<launch_id>`), so every process
+    /// it starts is accounted for and killed with it, including processes that leave its
+    /// session, and whatever it leaves behind is killed when its wrapper exits.
+    ///
+    /// Linux only, and on by default there. Needs cgroup v2 and a delegated service cgroup
+    /// (`Delegate=yes`, see resources/openrqd.service). When unavailable, rqd logs a warning at
+    /// startup and tracks frames by session, as when disabled. Read at startup.
+    pub frame_cgroups: bool,
+    /// How long a frame contained in a cgroup (see `frame_cgroups`) gets to exit after the
+    /// SIGTERM of a kill request before every process left in its cgroup is SIGKILLed. Frames
+    /// without a cgroup follow `kill_monitor_timeout`/`force_kill_after_timeout` instead.
+    #[serde(with = "humantime_serde")]
+    pub frame_cgroup_kill_grace_period: Duration,
     pub docker_mounts: Vec<DockerMountConfig>,
     pub docker_default_image: String,
     pub docker_images: HashMap<String, String>,
@@ -498,6 +566,8 @@ impl Default for RunnerConfig {
             kill_monitor_interval: Duration::from_secs(120),
             kill_monitor_timeout: Duration::from_secs(1200),
             force_kill_after_timeout: false,
+            frame_cgroups: cfg!(target_os = "linux"),
+            frame_cgroup_kill_grace_period: Duration::from_secs(30),
             docker_mounts: Vec::new(),
             docker_default_image: "ubuntu:latest".to_string(),
             docker_images: HashMap::new(),
@@ -511,7 +581,19 @@ impl Default for RunnerConfig {
     }
 }
 
+/// Longest grace period a killed frame contained in a cgroup gets, whatever
+/// `frame_cgroup_kill_grace_period` says. Keeps deadlines computed from it from overflowing.
+const MAX_FRAME_CGROUP_KILL_GRACE: Duration = Duration::from_secs(60 * 60);
+
 impl RunnerConfig {
+    /// The grace period a killed frame contained in a cgroup actually gets:
+    /// `frame_cgroup_kill_grace_period`, clamped between one second and one hour so deadlines
+    /// derived from it stay meaningful and never overflow.
+    pub fn frame_cgroup_kill_grace(&self) -> Duration {
+        self.frame_cgroup_kill_grace_period
+            .clamp(Duration::from_secs(1), MAX_FRAME_CGROUP_KILL_GRACE)
+    }
+
     /// Returns the current compiled `log_exit_status_rules`, seeding the shared cell from this
     /// config's raw fields on first call.
     ///

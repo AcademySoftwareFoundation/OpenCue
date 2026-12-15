@@ -156,23 +156,27 @@ class SubscriptionGraphWidget(QtWidgets.QWidget):
         """Refreshes the displayed data."""
         # pylint: disable=protected-access
         for sub_bar in self.__subBars:
-            sub_bar._getUpdate()
+            sub_bar._update()
 
 
 class SubGraphTreeWidget(cuegui.AbstractTreeWidget.AbstractTreeWidget):
     """Tree for displaying a subscription graph."""
 
     def __init__(self, parent):
+        # Set before the base __init__, which starts the first refresh.
+        self.__show = None
+        # Allocations by name, fetched with the subscriptions off the GUI thread, so
+        # painting a booking bar never calls the cuebot.
+        self.__allocations = {}
         self.startColumnsForType(cuegui.Constants.TYPE_SUB)
         self.addColumn("_Name", 110, id=0,
                        data=lambda sub: sub.data.allocation_name)
         self.addColumn("_Booking Bar", 125, id=1,
                        delegate=cuegui.ItemDelegate.SubBookingBarDelegate,
-                       data=lambda sub: opencue.api.findAllocation(sub.data.allocation_name))
+                       data=lambda sub: self.__allocations.get(sub.data.allocation_name))
         cuegui.AbstractTreeWidget.AbstractTreeWidget.__init__(self, parent)
 
         self.header().hide()
-        self.__show = None
 
         # Used to build right click context menus
         self.__menuActions = cuegui.MenuActions.MenuActions(
@@ -183,39 +187,59 @@ class SubGraphTreeWidget(cuegui.AbstractTreeWidget.AbstractTreeWidget):
         # self.setUpdateInterval(30)
 
     def setShow(self, show=None):
-        """Sets the current show."""
+        """Sets the current show, a show or its name. A name is looked up off the GUI
+        thread, with the subscriptions."""
         self._itemsLock.lockForWrite()
         try:
-            if not show:
-                self.__show = None
-            elif cuegui.Utils.isShow(show):
-                self.__show = show
-            elif isinstance(show, str):
-                try:
-                    self.__show = opencue.api.findShow(show)
-                except opencue.exception.CueException:
-                    pass
-            self._update()
+            self.__show = show or None
         finally:
             self._itemsLock.unlock()
+        self._update()
 
     def getShow(self):
-        """Gets the current show."""
-        return self.__show
+        """Gets the current show, or None while a show set by name is not resolved yet
+        (or does not exist)."""
+        return self.__show if cuegui.Utils.isShow(self.__show) else None
 
     def _createItem(self, rpcObject):
         """Creates a widget item for the current subscription."""
         return SubscriptionWidgetItem(rpcObject, self)
 
     def _getUpdate(self):
-        """Returns the proper data from the cuebot"""
-        self._itemsLock.lockForWrite()
+        """Returns the requested show, the show, its subscriptions and their allocations.
+        Runs on a worker thread; the lock is held only to read the show, never across a
+        cuebot call."""
+        self._itemsLock.lockForRead()
         try:
-            if self.__show:
-                return self.__show.getSubscriptions()
-            return []
+            requested = self.__show
         finally:
             self._itemsLock.unlock()
+        show = requested
+        if isinstance(requested, str):
+            try:
+                show = opencue.api.findShow(requested)
+            except opencue.exception.CueException:
+                show = None
+        if not show:
+            return requested, None, [], {}
+        subscriptions = show.getSubscriptions()
+        allocations = {}
+        for sub in subscriptions:
+            name = sub.data.allocation_name
+            if name not in allocations:
+                allocations[name] = opencue.api.findAllocation(name)
+        return requested, show, subscriptions, allocations
+
+    def _processUpdate(self, work, rpcObjects):
+        """Shows the subscriptions, unless the show changed since they were requested."""
+        requested, show, subscriptions, allocations = rpcObjects
+        if requested is not self.__show:
+            return
+        if show is not None:
+            self.__show = show
+        self.__allocations = allocations
+        # pylint: disable=protected-access
+        cuegui.AbstractTreeWidget.AbstractTreeWidget._processUpdate(self, work, subscriptions)
 
     def contextMenuEvent(self, e):
         """Event handler for showing the context menu."""
@@ -226,7 +250,7 @@ class SubGraphTreeWidget(cuegui.AbstractTreeWidget.AbstractTreeWidget):
         menu.addSeparator()
         self.__menuActions.subscriptions().addAction(menu, "delete")
         menu.addSeparator()
-        if self.__show:
+        if self.getShow():
             new_action = QtWidgets.QAction('Add new subscription', self)
             new_action.triggered.connect(self.createSubscription)  # pylint: disable=no-member
             menu.addAction(new_action)
@@ -234,7 +258,7 @@ class SubGraphTreeWidget(cuegui.AbstractTreeWidget.AbstractTreeWidget):
 
     def createSubscription(self):
         """Shows a dialog for creating a new subscription."""
-        d = cuegui.CreatorDialog.SubscriptionCreatorDialog(show=self.__show)
+        d = cuegui.CreatorDialog.SubscriptionCreatorDialog(show=self.getShow())
         d.exec_()
 
     def tick(self):

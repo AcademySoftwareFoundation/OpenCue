@@ -402,7 +402,8 @@ class AbstractTreeWidget(QtWidgets.QTreeWidget):
             self.app.threadpool.queue(
                 self._getUpdate,
                 lambda work, rpcObjects: self._processUpdateInOrder(seq, work, rpcObjects),
-                "getting data for %s" % self.__class__)
+                # Per widget: the pool drops a task queued under a pending task's key.
+                "getting data for %s %x" % (self.__class__, id(self)))
         else:
             logger.warning("threadpool not found, doing work in gui thread")
             self._processUpdateInOrder(seq, None, self._getUpdate())
