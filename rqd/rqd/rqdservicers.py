@@ -52,12 +52,12 @@ class RqdInterfaceServicer(opencue_proto.rqd_pb2_grpc.RqdInterfaceServicer):
     def GetRunningFrameStatus(self, request, context):
         """RPC call to return the frame info for the given frame id"""
         log.info("Request received: getRunningFrameStatus")
-        frame = self.rqCore.getRunningFrame(request.frameId)
+        frame = self.rqCore.getRunningFrame(request.frame_id)
         if frame:
             return opencue_proto.rqd_pb2.RqdStaticGetRunningFrameStatusResponse(
                 running_frame_info=frame.runningFrameInfo())
         context.set_details(
-            "The requested frame was not found. frameId: {}".format(request.frameId))
+            "The requested frame was not found. frameId: {}".format(request.frame_id))
         context.set_code(grpc.StatusCode.NOT_FOUND)
         return opencue_proto.rqd_pb2.RqdStaticGetRunningFrameStatusResponse()
 
