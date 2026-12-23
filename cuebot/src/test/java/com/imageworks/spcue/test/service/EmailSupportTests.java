@@ -26,7 +26,9 @@ import org.springframework.test.context.junit4.AbstractTransactionalJUnit4Spring
 import org.springframework.test.context.support.AnnotationConfigContextLoader;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.imageworks.spcue.FrameStateTotals;
 import com.imageworks.spcue.JobDetail;
+import com.imageworks.spcue.LayerStats;
 import com.imageworks.spcue.config.TestAppConfig;
 import com.imageworks.spcue.dao.DependDao;
 import com.imageworks.spcue.dao.FrameDao;
@@ -41,6 +43,7 @@ import com.imageworks.spcue.service.JobLauncher;
 import com.imageworks.spcue.service.JobSpec;
 
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
 
 @Transactional
 @ContextConfiguration(classes = TestAppConfig.class, loader = AnnotationConfigContextLoader.class)
@@ -154,5 +157,45 @@ public class EmailSupportTests extends AbstractTransactionalJUnit4SpringContextT
         job.email = "  ";
         assertArrayEquals(new String[] {"testuser@opencue.io"},
                 emailSupport.getFailingEmailRecipients(job));
+    }
+
+    @Test
+    public void testJobStatusWithEatenFrames() {
+        FrameStateTotals totals = new FrameStateTotals();
+        totals.total = 10;
+        totals.succeeded = 10;
+        assertEquals("Succeeded ", EmailSupport.getJobStatus(totals, false));
+
+        totals.succeeded = 3;
+        totals.eaten = 7;
+        assertEquals("Succeeded ", EmailSupport.getJobStatus(totals, false));
+
+        totals.succeeded = 0;
+        totals.eaten = 10;
+        assertEquals("Succeeded ", EmailSupport.getJobStatus(totals, false));
+
+        totals.eaten = 9;
+        totals.dead = 1;
+        assertEquals("Failed ", EmailSupport.getJobStatus(totals, false));
+
+        totals.dead = 0;
+        totals.waiting = 1;
+        assertEquals("Failed ", EmailSupport.getJobStatus(totals, false));
+
+        assertEquals("Failing ", EmailSupport.getJobStatus(totals, true));
+    }
+
+    @Test
+    public void testLayerStatsFailedFrames() {
+        FrameStateTotals totals = new FrameStateTotals();
+        totals.total = 10;
+        totals.succeeded = 4;
+        totals.eaten = 3;
+        totals.waiting = 2;
+        totals.dead = 1;
+
+        LayerStats stats = new LayerStats();
+        stats.setFrameStateTotals(totals);
+        assertEquals(1, stats.getFailedFrames());
     }
 }
