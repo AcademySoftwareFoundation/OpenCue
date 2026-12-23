@@ -223,6 +223,20 @@ public class EmailSupport {
         return d.email.split(",");
     }
 
+    /**
+     * Returns the job status label for summary emails. Eaten frames count as complete, so a job is
+     * reported as succeeded when all frames are succeeded or eaten and none are dead.
+     */
+    public static String getJobStatus(FrameStateTotals jts, boolean failing) {
+        if (failing) {
+            return "Failing ";
+        } else if (jts.total != jts.succeeded + jts.eaten || jts.dead > 0) {
+            return "Failed ";
+        } else {
+            return "Succeeded ";
+        }
+    }
+
     private void sendJobSummaryEmail(JobInterface job, JobDetail d, boolean failing,
             String[] recipients) {
 
@@ -238,14 +252,7 @@ public class EmailSupport {
             ExecutionSummary exj = jobManager.getExecutionSummary(job);
             FrameStateTotals jts = jobManager.getFrameStateTotals(job);
 
-            String status = "";
-            if (failing) {
-                status = "Failing ";
-            } else if (jts.total != jts.succeeded) {
-                status = "Failed ";
-            } else {
-                status = "Succeeded ";
-            }
+            String status = getJobStatus(jts, failing);
 
             context.put("jobName", d.name);
             context.put("jobStatus", status.toUpperCase());
@@ -259,7 +266,7 @@ public class EmailSupport {
             context.put("deadFrames", jts.dead);
             context.put("waitingFrames", jts.waiting);
             context.put("eatenFrames", jts.eaten);
-            context.put("failedFrames", jts.dead + jts.eaten + jts.waiting);
+            context.put("failedFrames", jts.dead);
             context.put("checkpointFrames", jts.checkpoint);
             context.put("maxRSS",
                     String.format(Locale.ROOT, "%.1fGB", exj.highMemoryKb / 1024.0 / 1024.0));

@@ -97,7 +97,7 @@ public class LayerStats {
     }
 
     public int getFailedFrames() {
-        return frameStateTotals.waiting + frameStateTotals.dead + frameStateTotals.eaten;
+        return frameStateTotals.dead;
     }
 
     public String getGraphLegend() {
