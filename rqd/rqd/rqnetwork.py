@@ -124,7 +124,7 @@ class RunningFrame(object):
         :rtype: opencue_proto.report_pb2.ChildrenProcStats
         """
         childrenProc = opencue_proto.report_pb2.ChildrenProcStats()
-        for proc, values in self.childrenProcs.items():
+        for proc, values in self.childrenProcs.copy().items():
             procStats = opencue_proto.report_pb2.ProcStats()
             procStatFile = opencue_proto.report_pb2.Stat()
             procStatmFile = opencue_proto.report_pb2.Statm()
