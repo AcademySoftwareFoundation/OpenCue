@@ -163,9 +163,21 @@ def buildLayer(layerData, command, lastLayer=None):
     return layer
 
 
+def isDynamicCmd(cmd):
+    """Check whether a layer's command dict came from a config-driven widget.
+
+    Dynamic widgets key their data with (flag, isPath, isMandatory) 3-tuples,
+    while built-in widgets (including the plugin-specific ones used inside
+    Nuke and Maya) key it with plain strings. A config-driven layer type can
+    therefore carry either form. See issue #2077.
+    """
+    return all(isinstance(key, tuple) for key in cmd)
+
+
 def buildLayerCommand(layerData, silent=False):
     """Builds the command to be sent per jobType"""
-    if layerData.layerType in JobTypes.JobTypes.FROM_CONFIG_FILE:
+    if (layerData.layerType in JobTypes.JobTypes.FROM_CONFIG_FILE
+            and isDynamicCmd(layerData.cmd)):
         command = buildDynamicCmd(layerData)
     elif layerData.layerType == JobTypes.JobTypes.MAYA:
         command = buildMayaCmd(layerData, silent)

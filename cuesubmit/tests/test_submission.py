@@ -20,12 +20,14 @@ from __future__ import print_function
 from __future__ import division
 from __future__ import absolute_import
 
+import contextlib
 import unittest
 
 import mock
 
 import outline.depend
 
+import cuesubmit.Constants
 import cuesubmit.JobTypes
 import cuesubmit.Layer
 import cuesubmit.Submission
@@ -79,6 +81,58 @@ SHELL_LAYER_DATA = {
     'services': ['shell'],
     'dependType': cuesubmit.Layer.DependType.Frame,
 }
+
+# Issue #2077: with CUESUBMIT_CONFIG_FILE set, the built-in types are also
+# listed in FROM_CONFIG_FILE, but the plugin submitters (CueNukeSubmit,
+# CueMayaSubmit) keep their built-in settings widgets, which emit plain string
+# command keys instead of the dynamic widgets' 3-tuples.
+CONFIG_FILE_LAYER_TYPES = ['Shell', 'Maya', 'Blender', 'Nuke']
+
+# 'configured-nuke' differs from the built-in 'nuke' on purpose, so tests can
+# tell which builder produced the command.
+CONFIG_RENDER_CMDS = {
+    'Nuke': {'command': 'configured-nuke', 'services': ['nuke']},
+}
+
+# What DynamicSettingsWidget.getCommandData() produces for a config-driven
+# Nuke type: keys are (flag, isPath, isMandatory) 3-tuples.
+NUKE_DYNAMIC_LAYER_DATA = {
+    'name': 'arbitraryNukeLayer_name',
+    'layerType': cuesubmit.JobTypes.JobTypes.NUKE,
+    'cmd': {
+        ('-X', False, True): 'Write1',
+        ('-F', False, False): '#FRAME_START#-#FRAME_END#',
+        ('-x', True, True): '/path/to/script.nk',
+    },
+    'layerRange': '17-124',
+    'cores': '1',
+    'services': ['nuke'],
+}
+
+# 'cam' is exactly 3 characters, so it would unpack into a 3-tuple without
+# erroring; with a config file loaded these keys must never reach
+# buildDynamicCmd (issue #2077).
+SHORT_STRING_KEY_LAYER_DATA = {
+    'name': 'arbitraryNukeLayer_name',
+    'layerType': cuesubmit.JobTypes.JobTypes.NUKE,
+    'cmd': {'cam': 'x', 'nukeFile': '/path/to/script.nk'},
+    'layerRange': '17-124',
+    'cores': '1',
+    'services': ['nuke'],
+}
+
+
+@contextlib.contextmanager
+def configFileLoaded():
+    """Simulate an active CUESUBMIT_CONFIG_FILE (issue #2077).
+
+    Constants.RENDER_CMDS and JobTypes.FROM_CONFIG_FILE are read at import
+    time, so the config-loaded state is simulated by patching them directly.
+    """
+    with mock.patch.object(cuesubmit.JobTypes.JobTypes, 'FROM_CONFIG_FILE',
+                           list(CONFIG_FILE_LAYER_TYPES)), \
+            mock.patch.dict(cuesubmit.Constants.RENDER_CMDS, CONFIG_RENDER_CMDS):
+        yield
 
 
 @mock.patch('outline.cuerun.launch')
@@ -243,6 +297,100 @@ class SubmissionTests(unittest.TestCase):
 
         ol = launchMock.call_args[0][0]
         self.assertIsNone(ol.get_facility())
+
+
+class BuildLayerCommandConfigFileTests(unittest.TestCase):
+    """buildLayerCommand behavior with a CUESUBMIT_CONFIG_FILE active (issue #2077)."""
+
+    @mock.patch('outline.cuerun.launch')
+    def testSubmitNukeJobWithConfigFile(self, launchMock):
+        with configFileLoaded():
+            cuesubmit.Submission.submitJob({
+                'name': 'arbitrary-nuke-job',
+                'shot': 'arbitrary-shot-name',
+                'show': 'arbitrary-show-name',
+                'username': 'arbitrary-user',
+                'layers': [cuesubmit.Layer.LayerData.buildFactory(**NUKE_LAYER_DATA)],
+            })
+
+        ol = launchMock.call_args[0][0]
+        layer = ol.get_layer(NUKE_LAYER_DATA['name'])
+        self.assertEqual(
+            [
+                'nuke', '-F', '#IFRAME#', '-X', NUKE_LAYER_DATA['cmd']['writeNodes'],
+                '-x', NUKE_LAYER_DATA['cmd']['nukeFile']
+            ],
+            layer.get_arg('command')
+        )
+
+    def testNukeStringKeysWithConfigSilent(self):
+        # Startup path: CueSubmitWidget builds the preview with silent=True.
+        with configFileLoaded():
+            command = cuesubmit.Submission.buildLayerCommand(
+                cuesubmit.Layer.LayerData.buildFactory(**NUKE_LAYER_DATA), silent=True)
+        self.assertEqual('nuke -F #IFRAME# -X Write1,Write2 -x /path/to/script.nk', command)
+
+    def testNukeStringKeysWithConfigStrict(self):
+        # Submit path: submitJob builds the command with silent=False.
+        with configFileLoaded():
+            command = cuesubmit.Submission.buildLayerCommand(
+                cuesubmit.Layer.LayerData.buildFactory(**NUKE_LAYER_DATA), silent=False)
+        self.assertEqual('nuke -F #IFRAME# -X Write1,Write2 -x /path/to/script.nk', command)
+
+    def testMayaStringKeysWithConfigSilent(self):
+        with configFileLoaded():
+            command = cuesubmit.Submission.buildLayerCommand(
+                cuesubmit.Layer.LayerData.buildFactory(**MAYA_LAYER_DATA), silent=True)
+        self.assertEqual(
+            'Render -r file -s #FRAME_START# -e #FRAME_END# -cam renderCam /path/to/scene.ma',
+            command)
+
+    def testMayaStringKeysWithConfigStrict(self):
+        with configFileLoaded():
+            command = cuesubmit.Submission.buildLayerCommand(
+                cuesubmit.Layer.LayerData.buildFactory(**MAYA_LAYER_DATA), silent=False)
+        self.assertEqual(
+            'Render -r file -s #FRAME_START# -e #FRAME_END# -cam renderCam /path/to/scene.ma',
+            command)
+
+    def testTupleKeysWithConfigUsesDynamicBuilder(self):
+        with configFileLoaded():
+            command = cuesubmit.Submission.buildLayerCommand(
+                cuesubmit.Layer.LayerData.buildFactory(**NUKE_DYNAMIC_LAYER_DATA),
+                silent=True)
+        self.assertEqual(
+            'configured-nuke -X Write1 -F #FRAME_START#-#FRAME_END#'
+            ' -x "/path/to/script.nk"',
+            command)
+
+    def testEmptyCmdWithConfigUsesDynamicCommand(self):
+        with configFileLoaded():
+            command = cuesubmit.Submission.buildLayerCommand(
+                cuesubmit.Layer.LayerData.buildFactory(
+                    name='arbitraryNukeLayer_name',
+                    layerType=cuesubmit.JobTypes.JobTypes.NUKE,
+                    cmd={}),
+                silent=True)
+        self.assertEqual('configured-nuke', command)
+
+    def testUnknownLayerTypeWithConfig(self):
+        layer = cuesubmit.Layer.LayerData.buildFactory(
+            name='arbitraryHoudiniLayer_name', layerType='Houdini', cmd={'arg': 'value'})
+        with configFileLoaded():
+            self.assertEqual(
+                'Error: unrecognized layer type Houdini',
+                cuesubmit.Submission.buildLayerCommand(layer, silent=True))
+            with self.assertRaises(ValueError):
+                cuesubmit.Submission.buildLayerCommand(layer, silent=False)
+
+    def testShortStringKeysWithConfig(self):
+        # A 3-char string key would unpack silently inside buildDynamicCmd;
+        # the built-in builder must handle it instead (issue #2077).
+        with configFileLoaded():
+            command = cuesubmit.Submission.buildLayerCommand(
+                cuesubmit.Layer.LayerData.buildFactory(**SHORT_STRING_KEY_LAYER_DATA),
+                silent=True)
+        self.assertEqual('nuke -F #IFRAME# -x /path/to/script.nk', command)
 
 
 if __name__ == '__main__':
